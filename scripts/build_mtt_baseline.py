@@ -239,6 +239,22 @@ def _write_thresholds(out_root: Path, man: dict, real_data: Path) -> None:
     out.to_csv(out_root / "sample_thresholds.csv", index=False)
 
 
+def _dry_run(ids: list[str], samples: "pd.DataFrame", fires: "pd.DataFrame",
+             args) -> None:
+    """Print the per-fire plan (LFPS version, grid, burn minutes, bbox)."""
+    for fire_id in ids:
+        rows = samples[samples["fire_id"].astype(str) == fire_id]
+        rows = rows.sort_values("step")
+        grid = mb.union_grid(rows)
+        lg = mb.landscape_grid(grid, args.resolution)
+        requested, version = mb.lfps_version(fires.loc[fire_id],
+                                             args.landfire_version)
+        print(f"{fire_id}  LF{version} ({requested})  "
+              f"{lg.cols}x{lg.rows} @ {lg.res_m:g} m  "
+              f"sim={mb.MINUTES_PER_STEP * len(rows)} min  "
+              f"bbox={mb.bbox_4326(lg)}")
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     real_data = Path(args.real_data)
@@ -267,17 +283,11 @@ def main(argv=None) -> int:
     samples = samples[samples["fire_id"].astype(str).isin(ids)]
 
     if args.dry_run:
-        for fire_id in ids:
-            rows = samples[samples["fire_id"].astype(str) == fire_id]
-            rows = rows.sort_values("step")
-            grid = mb.union_grid(rows)
-            lg = mb.landscape_grid(grid, args.resolution)
-            requested, version = mb.lfps_version(fires.loc[fire_id],
-                                                 args.landfire_version)
-            print(f"{fire_id}  LF{version} ({requested})  "
-                  f"{lg.cols}x{lg.rows} @ {lg.res_m:g} m  "
-                  f"sim={mb.MINUTES_PER_STEP * len(rows)} min  "
-                  f"bbox={mb.bbox_4326(lg)}")
+        try:
+            _dry_run(ids, samples, fires, args)
+        except mb.MttBuildError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     out_root.mkdir(parents=True, exist_ok=True)

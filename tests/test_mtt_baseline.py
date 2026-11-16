@@ -70,6 +70,65 @@ def test_window_transform_is_cell_centre_addressed():
     assert lon == pytest.approx(lon0 + col * mb.CELL_DEG)
 
 
+def test_projection_probe_round_trips_a_conus_point():
+    proj = mb.projection()
+    x, y = proj.transform(-118.85, 34.79)
+    assert np.isfinite([x, y]).all()
+    assert x < 0 and y > 0          # EPSG:5070 easting/northing sanity
+    lon, lat = proj.to_lonlat(x, y)
+    assert lon == pytest.approx(-118.85, abs=1e-6)
+    assert lat == pytest.approx(34.79, abs=1e-6)
+
+
+def test_projection_survives_an_always_xy_ignoring_build(monkeypatch):
+    """Reproduce the Windows build where always_xy=True is silently ignored.
+
+    The forward probe must detect that the arguments are read as (lat, lon)
+    and swap, instead of returning (inf, inf) for a valid CONUS point.
+    """
+    import pyproj
+    real = pyproj.Transformer.from_crs
+
+    def fake_from_crs(crs_from, crs_to, always_xy=False):
+        if always_xy:
+            # the broken build: the flag is ignored, EPSG-native order is used
+            return real(crs_from, crs_to, always_xy=False)
+        return real(crs_from, crs_to, always_xy=False)
+
+    monkeypatch.setattr(pyproj.Transformer, "from_crs", staticmethod(fake_from_crs))
+    proj = mb.Projection()
+    x, y = proj.transform(-118.85, 34.79)
+    assert np.isfinite([x, y]).all()
+    lon, lat = proj.to_lonlat(x, y)
+    assert lon == pytest.approx(-118.85, abs=1e-6)
+    assert lat == pytest.approx(34.79, abs=1e-6)
+
+
+def test_landscape_grid_bounds_are_finite():
+    grid = mb.union_grid(_rows([(11, 9), (14, 12)]))
+    lg = mb.landscape_grid(grid, 375.0)
+    assert np.isfinite([lg.xmin, lg.ymin, lg.xmax, lg.ymax]).all()
+    x, y = mb.projection().transform(grid.lon0, grid.lat0)
+    assert lg.xmin < x < lg.xmax and lg.ymin < y < lg.ymax
+
+
+def test_reproject_geometry_keeps_holes_and_is_finite():
+    from shapely.geometry import Polygon
+    lat0, lon0 = 34.48271429540109, -98.69241984886516
+    ring = [(lon0 + 0.0, lat0 + 0.0), (lon0 + 0.0, lat0 + 0.09),
+            (lon0 + 0.09, lat0 + 0.09), (lon0 + 0.09, lat0 + 0.0)]
+    hole = [(lon0 + 0.03, lat0 + 0.03), (lon0 + 0.03, lat0 + 0.06),
+            (lon0 + 0.06, lat0 + 0.06), (lon0 + 0.06, lat0 + 0.03)]
+    out = mb.reproject_geometry(Polygon(ring, [hole]),
+                               mb.projection().transform)
+    assert out.geom_type == "Polygon"
+    assert np.isfinite(out.bounds).all()
+    assert len(out.interiors) == 1
+    # 0.09 deg box at 34.5 N is ~10.0 x 8.3 km (82.5 km2) minus a 3.3 x 2.8 km
+    # hole (9.2 km2): ~73 km2.
+    assert out.area == pytest.approx(73.3e6, rel=0.02)
+
+
 def test_landscape_grid_snaps_and_covers():
     grid = mb.union_grid(_rows([(11, 9), (14, 12)]))
     lg = mb.landscape_grid(grid, 375.0)

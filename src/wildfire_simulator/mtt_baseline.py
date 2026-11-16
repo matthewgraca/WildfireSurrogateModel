@@ -45,7 +45,7 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 # The repo's stray PROJ_LIB/PROJ_DATA (bundled Windows GDAL data) must be
 # neutralized BEFORE any pyproj import, exactly as the farsite tools do.
@@ -87,8 +87,6 @@ NODE_SPREAD_LAT = 6
 NODE_SPREAD_VERT = 4
 PROCESSORS = 8
 
-_T_4326_5070 = Transformer.from_crs(4326, EPSG_LANDSCAPE, always_xy=True)
-_T_5070_4326 = Transformer.from_crs(EPSG_LANDSCAPE, 4326, always_xy=True)
 _CRS_4326 = CRS.from_epsg(4326)
 _CRS_5070 = CRS.from_epsg(EPSG_LANDSCAPE)
 
@@ -99,6 +97,87 @@ class MttBuildError(RuntimeError):
 
 class LandscapeCoverageError(MttBuildError):
     """The LFPS raster does not cover the whole landscape grid."""
+
+
+class Projection:
+    """(lon, lat) <-> EPSG:5070 with a probe-resolved axis order.
+
+    Some Windows conda pyproj builds ignore ``always_xy=True`` (or are broken
+    for it): a valid CONUS ``(lon, lat)`` comes back as ``(inf, inf)``.
+    ``farsite-docker/tools/proj_axes.py`` documents and solves this for the
+    sibling repo; the probe is inlined here so this package imports and its
+    tests run without that checkout.
+
+    Probe rule: the wrong argument order feeds a latitude below -90 into the
+    geographic axis, so PROJ returns a non-finite result; the first
+    ``(transformer, order)`` pair yielding finite output for an in-domain CONUS
+    point is the correct one. The reverse direction is validated by requiring a
+    self-consistent round trip back to that point.
+    """
+
+    _LON, _LAT = -118.85, 34.79
+    _TOL_M = 5.0
+
+    def __init__(self):
+        self._forward = None
+        self._forward_swap = False
+        for always_xy in (True, False):
+            transformer = Transformer.from_crs(4326, EPSG_LANDSCAPE,
+                                               always_xy=always_xy)
+            for swap, args in ((False, (self._LON, self._LAT)),
+                               (True, (self._LAT, self._LON))):
+                x, y = transformer.transform(*args)
+                if math.isfinite(x) and math.isfinite(y):
+                    self._forward, self._forward_swap = transformer, swap
+                    break
+            if self._forward is not None:
+                break
+        if self._forward is None:
+            raise MttBuildError(
+                "pyproj cannot project a valid CONUS point to EPSG:5070 - "
+                "stray PROJ_LIB/PROJ_DATA or a broken pyproj install")
+        px, py = self.transform(self._LON, self._LAT)
+        self._reverse = None
+        self._reverse_swap = False
+        for always_xy in (True, False):
+            transformer = Transformer.from_crs(EPSG_LANDSCAPE, 4326,
+                                               always_xy=always_xy)
+            ra, rb = transformer.transform(px, py)
+            for swap, (lon, lat) in ((False, (ra, rb)), (True, (rb, ra))):
+                x2, y2 = self.transform(lon, lat)
+                if (math.isfinite(x2) and math.isfinite(y2)
+                        and abs(x2 - px) < self._TOL_M
+                        and abs(y2 - py) < self._TOL_M):
+                    self._reverse, self._reverse_swap = transformer, swap
+                    break
+            if self._reverse is not None:
+                break
+        if self._reverse is None:
+            raise MttBuildError(
+                "cannot resolve the EPSG:5070 -> WGS84 axis order")
+
+    def transform(self, lon: float, lat: float) -> tuple[float, float]:
+        """(lon, lat) in WGS84 -> (x, y) in EPSG:5070."""
+        args = (lon, lat) if not self._forward_swap else (lat, lon)
+        x, y = self._forward.transform(*args)
+        return float(x), float(y)
+
+    def to_lonlat(self, x: float, y: float) -> tuple[float, float]:
+        """(x, y) in EPSG:5070 -> (lon, lat) in WGS84."""
+        ra, rb = self._reverse.transform(x, y)
+        lon, lat = (ra, rb) if not self._reverse_swap else (rb, ra)
+        return float(lon), float(lat)
+
+
+_PROJECTION: Projection | None = None
+
+
+def projection() -> Projection:
+    """The probe-resolved WGS84 <-> EPSG:5070 transform (built once)."""
+    global _PROJECTION
+    if _PROJECTION is None:
+        _PROJECTION = Projection()
+    return _PROJECTION
 
 
 # ---------------------------------------------------------------------------
@@ -222,9 +301,13 @@ def landscape_grid(grid: Grid, res_m: float = RES_M,
     south = t.f - (grid.rows + pad_cells) * grid.res_deg
     xs, ys = [], []
     for lon, lat in _densified_bbox(west, south, east, north):
-        x, y = _T_4326_5070.transform(lon, lat)
+        x, y = projection().transform(lon, lat)
         xs.append(x)
         ys.append(y)
+    if not all(math.isfinite(v) for v in (min(xs), max(xs), min(ys), max(ys))):
+        raise MttBuildError(
+            "non-finite EPSG:5070 landscape bounds - the WGS84 -> EPSG:5070 "
+            "projection returned inf (stray PROJ_LIB/PROJ_DATA?)")
     xmin = math.floor(min(xs) / res_m) * res_m
     xmax = math.ceil(max(xs) / res_m) * res_m
     ymin = math.floor(min(ys) / res_m) * res_m
@@ -239,21 +322,16 @@ def landscape_grid(grid: Grid, res_m: float = RES_M,
 
 def bbox_4326(lg: LandscapeGrid, pad_deg: float = 0.01) -> str:
     """LFPS ``W S E N`` bbox of the landscape grid, padded in degrees."""
-    lons, lats = _T_5070_4326.transform(
-        *_zip_pts(_densified_bbox(lg.xmin, lg.ymin, lg.xmax, lg.ymax)))
+    lons, lats = [], []
+    for x, y in _densified_bbox(lg.xmin, lg.ymin, lg.xmax, lg.ymax):
+        lon, lat = projection().to_lonlat(x, y)
+        lons.append(lon)
+        lats.append(lat)
     w = float(min(lons)) - pad_deg
     s = float(min(lats)) - pad_deg
     e = float(max(lons)) + pad_deg
     n = float(max(lats)) + pad_deg
     return f"{w:.6f} {s:.6f} {e:.6f} {n:.6f}"
-
-
-def _zip_pts(pts: Iterable[tuple[float, float]]) -> tuple[list[float], list[float]]:
-    xs, ys = [], []
-    for x, y in pts:
-        xs.append(x)
-        ys.append(y)
-    return xs, ys
 
 
 def lfps_version(fires_row, override: str | None = None) -> tuple[str, str]:
@@ -423,11 +501,26 @@ def polygonal(geom):
     return None if merged.is_empty else merged
 
 
+def reproject_geometry(geom, transform):
+    """Apply ``(lon, lat) -> (x, y)`` to every vertex of a (multi)polygon.
+
+    Vertex-wise on purpose: the probe-resolved transform is scalar, and the
+    ignition has a few hundred vertices, so geopandas' array path (and its own
+    axis-order assumptions) is not worth the coupling.
+    """
+    if isinstance(geom, Polygon):
+        return Polygon([transform(x, y) for x, y in geom.exterior.coords],
+                       [[transform(x, y) for x, y in ring.coords]
+                        for ring in geom.interiors])
+    if isinstance(geom, MultiPolygon):
+        return MultiPolygon([reproject_geometry(part, transform)
+                             for part in geom.geoms])
+    raise MttBuildError(f"cannot reproject a {geom.geom_type} ignition")
+
+
 def to_landscape_crs(geom, lg: LandscapeGrid):
     """Reproject to EPSG:5070 and clip to the landscape."""
-    gdf = gpd.GeoDataFrame(geometry=[geom], crs="EPSG:4326").to_crs(
-        EPSG_LANDSCAPE)
-    clipped = polygonal(gdf.geometry.iloc[0].intersection(
+    clipped = polygonal(reproject_geometry(geom, projection().transform).intersection(
         box(lg.xmin, lg.ymin, lg.xmax, lg.ymax)))
     if clipped is None:
         raise MttBuildError("ignition_outside_landscape")
