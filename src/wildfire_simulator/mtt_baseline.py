@@ -47,16 +47,84 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# The repo's stray PROJ_LIB/PROJ_DATA (bundled Windows GDAL data) must be
-# neutralized BEFORE any pyproj import, exactly as the farsite tools do.
-for _proj_key in ("PROJ_LIB", "PROJ_DATA"):
-    os.environ.pop(_proj_key, None)
+# The inherited PROJ_LIB/PROJ_DATA is deliberately NOT touched here. A conda
+# pyproj on Windows finds proj.db only through its env's activated PROJ_DATA;
+# clearing it leaves PROJ without a database, so every coordinate comes back
+# non-finite. `Projection` probes the inherited environment first and only
+# falls back to pyproj's default data dir when the inherited one is unusable.
 
-import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyproj
+from pyproj import Transformer, datadir as proj_datadir
+
+
+def _proj_data_works() -> bool:
+    """True when pyproj can project the CONUS anchor with the current PROJ data."""
+    try:
+        transformer = Transformer.from_crs(4326, 5070, always_xy=True)
+    except Exception:  # noqa: BLE001 - probe
+        return False
+    for args in ((-118.85, 34.79), (34.79, -118.85)):
+        try:
+            x, y = transformer.transform(*args)
+        except Exception:  # noqa: BLE001 - probe
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            return True
+    return False
+
+
+_PROJ_TRIED: list[str] = []
+
+
+def _resolve_proj_data() -> tuple[str, str | None]:
+    """Pick a PROJ data dir that actually projects, before GDAL first use.
+
+    The inherited ``PROJ_LIB``/``PROJ_DATA`` is tried first and usually wins: a
+    conda pyproj on Windows finds ``proj.db`` only through its env's activated
+    ``PROJ_DATA``, so clearing it makes every coordinate non-finite. If the
+    inherited setup cannot project, fall back to pyproj's own default data dir
+    and then to a ``proj.db`` under ``sys.prefix``. A successful fallback is
+    exported as ``PROJ_DATA`` so GDAL/rasterio and the MTT child agree.
+    """
+    global _PROJ_TRIED
+    _PROJ_TRIED = ["inherited"]
+    if _proj_data_works():
+        return "inherited", None
+
+    def pyproj_default():
+        for key in ("PROJ_LIB", "PROJ_DATA"):
+            os.environ.pop(key, None)
+        proj_datadir.set_data_dir(None)
+
+    candidates = [("pyproj-default", pyproj_default)]
+    for name, path in (
+            ("sys.prefix/Library/share/proj",
+             os.path.join(sys.prefix, "Library", "share", "proj")),
+            ("sys.prefix/share/proj",
+             os.path.join(sys.prefix, "share", "proj"))):
+        if os.path.isfile(os.path.join(path, "proj.db")):
+            candidates.append(
+                (name, lambda p=path: proj_datadir.set_data_dir(p)))
+    for name, prepare in candidates:
+        _PROJ_TRIED.append(name)
+        try:
+            prepare()
+        except Exception:  # noqa: BLE001 - probe the next candidate
+            continue
+        if _proj_data_works():
+            return name, proj_datadir.get_data_dir()
+    return "unresolved", None
+
+
+_PROJ_SETUP, _PROJ_DATA_DIR = _resolve_proj_data()
+if _PROJ_DATA_DIR:
+    os.environ["PROJ_DATA"] = _PROJ_DATA_DIR
+    os.environ.pop("PROJ_LIB", None)
+
+import geopandas as gpd
 import rasterio
-from pyproj import Transformer
 from rasterio.crs import CRS
 from rasterio.enums import Resampling
 from rasterio.features import rasterize, shapes as polygonize
@@ -87,8 +155,29 @@ NODE_SPREAD_LAT = 6
 NODE_SPREAD_VERT = 4
 PROCESSORS = 8
 
-_CRS_4326 = CRS.from_epsg(4326)
-_CRS_5070 = CRS.from_epsg(EPSG_LANDSCAPE)
+_CRS_CACHE: dict[int, CRS] = {}
+
+
+def crs(epsg: int) -> CRS:
+    """``rasterio.crs.CRS`` for an EPSG code, built after the PROJ data probe."""
+    if epsg not in _CRS_CACHE:
+        try:
+            _CRS_CACHE[epsg] = CRS.from_epsg(epsg)
+        except Exception as exc:  # noqa: BLE001 - surface one clear message
+            raise MttBuildError(_proj_failure_message(
+                f"cannot build EPSG:{epsg} with the current PROJ data")) from exc
+    return _CRS_CACHE[epsg]
+
+
+def _proj_failure_message(headline: str) -> str:
+    return (
+        f"{headline}: pyproj {pyproj.__version__}, PROJ "
+        f"{pyproj.proj_version_str}, data dir {proj_datadir.get_data_dir()!r}, "
+        f"PROJ_DATA={os.environ.get('PROJ_DATA')!r}, "
+        f"PROJ_LIB={os.environ.get('PROJ_LIB')!r}, setup {_PROJ_SETUP!r} "
+        f"(tried: {', '.join(_PROJ_TRIED)}). Check that proj.db exists in the "
+        "data dir: python -c \"import pyproj; print(pyproj.datadir."
+        "get_data_dir())\"")
 
 
 class MttBuildError(RuntimeError):
@@ -102,47 +191,38 @@ class LandscapeCoverageError(MttBuildError):
 class Projection:
     """(lon, lat) <-> EPSG:5070 with a probe-resolved axis order.
 
-    Some Windows conda pyproj builds ignore ``always_xy=True`` (or are broken
-    for it): a valid CONUS ``(lon, lat)`` comes back as ``(inf, inf)``.
-    ``farsite-docker/tools/proj_axes.py`` documents and solves this for the
-    sibling repo; the probe is inlined here so this package imports and its
-    tests run without that checkout.
-
-    Probe rule: the wrong argument order feeds a latitude below -90 into the
-    geographic axis, so PROJ returns a non-finite result; the first
-    ``(transformer, order)`` pair yielding finite output for an in-domain CONUS
-    point is the correct one. The reverse direction is validated by requiring a
-    self-consistent round trip back to that point.
+    The PROJ data dir is resolved once at import (``_resolve_proj_data``). What
+    remains here is the axis order: some Windows pyproj builds ignore
+    ``always_xy=True``, so ``transform(lon, lat)`` is read as ``(lat, lon)``.
+    The wrong order feeds a latitude below -90 into the geographic axis and PROJ
+    returns a non-finite result, so the first ``(transformer, order)`` pair that
+    projects the CONUS anchor finitely is the correct one. The reverse direction
+    is validated by requiring a self-consistent round trip.
+    ``farsite-docker/tools/proj_axes.py`` documents the same quirk; the probe is
+    inlined so this package imports without that sibling checkout.
     """
 
     _LON, _LAT = -118.85, 34.79
     _TOL_M = 5.0
 
     def __init__(self):
-        self._forward = None
-        self._forward_swap = False
-        for always_xy in (True, False):
-            transformer = Transformer.from_crs(4326, EPSG_LANDSCAPE,
-                                               always_xy=always_xy)
-            for swap, args in ((False, (self._LON, self._LAT)),
-                               (True, (self._LAT, self._LON))):
-                x, y = transformer.transform(*args)
-                if math.isfinite(x) and math.isfinite(y):
-                    self._forward, self._forward_swap = transformer, swap
-                    break
-            if self._forward is not None:
-                break
-        if self._forward is None:
-            raise MttBuildError(
-                "pyproj cannot project a valid CONUS point to EPSG:5070 - "
-                "stray PROJ_LIB/PROJ_DATA or a broken pyproj install")
+        self.setup = _PROJ_SETUP
+        resolved = self._probe_forward()
+        if resolved is None:
+            raise MttBuildError(_proj_failure_message(
+                "cannot project a valid CONUS (lon, lat) to EPSG:5070"))
+        self._forward, self._forward_swap = resolved
+
         px, py = self.transform(self._LON, self._LAT)
         self._reverse = None
         self._reverse_swap = False
         for always_xy in (True, False):
-            transformer = Transformer.from_crs(EPSG_LANDSCAPE, 4326,
-                                               always_xy=always_xy)
-            ra, rb = transformer.transform(px, py)
+            try:
+                transformer = Transformer.from_crs(EPSG_LANDSCAPE, 4326,
+                                                   always_xy=always_xy)
+                ra, rb = transformer.transform(px, py)
+            except Exception:  # noqa: BLE001 - probe, try the next candidate
+                continue
             for swap, (lon, lat) in ((False, (ra, rb)), (True, (rb, ra))):
                 x2, y2 = self.transform(lon, lat)
                 if (math.isfinite(x2) and math.isfinite(y2)
@@ -153,8 +233,25 @@ class Projection:
             if self._reverse is not None:
                 break
         if self._reverse is None:
-            raise MttBuildError(
-                "cannot resolve the EPSG:5070 -> WGS84 axis order")
+            raise MttBuildError(_proj_failure_message(
+                "cannot resolve the EPSG:5070 -> WGS84 axis order"))
+
+    def _probe_forward(self):
+        for always_xy in (True, False):
+            try:
+                transformer = Transformer.from_crs(4326, EPSG_LANDSCAPE,
+                                                   always_xy=always_xy)
+            except Exception:  # noqa: BLE001 - probe, try the next candidate
+                continue
+            for swap, args in ((False, (self._LON, self._LAT)),
+                               (True, (self._LAT, self._LON))):
+                try:
+                    x, y = transformer.transform(*args)
+                except Exception:  # noqa: BLE001 - probe
+                    continue
+                if math.isfinite(x) and math.isfinite(y):
+                    return transformer, swap
+        return None
 
     def transform(self, lon: float, lat: float) -> tuple[float, float]:
         """(lon, lat) in WGS84 -> (x, y) in EPSG:5070."""
@@ -222,7 +319,7 @@ class LandscapeGrid:
 
     @property
     def crs(self) -> CRS:
-        return _CRS_5070
+        return crs(EPSG_LANDSCAPE)
 
 
 @dataclass(frozen=True)
@@ -540,7 +637,7 @@ def burnable_cells(cells: np.ndarray, fuel: np.ndarray) -> int:
                 & (fuel != NODATA)).sum())
 
 
-def write_ignition_shp(base: Path, geom, crs: CRS = _CRS_5070) -> Path:
+def write_ignition_shp(base: Path, geom, target_crs: CRS | None = None) -> Path:
     """Write the ignition polygon shapefile (``ENTITY``/``VALUE`` fields).
 
     The ``.prj`` is rewritten as WKT1_GDAL: the MTT/FARSITE DLL's embedded GDAL
@@ -548,11 +645,12 @@ def write_ignition_shp(base: Path, geom, crs: CRS = _CRS_5070) -> Path:
     ``farsite-docker/tools/calfire_ignition.py`` applies to its ignition seed.
     """
     base = Path(base)
+    target = target_crs if target_crs is not None else crs(EPSG_LANDSCAPE)
     gdf = gpd.GeoDataFrame({"ENTITY": [0], "VALUE": [0]}, geometry=[geom],
-                           crs=crs)
+                           crs=target)
     shp = base.with_suffix(".shp")
     gdf.to_file(shp, driver="ESRI Shapefile")
-    base.with_suffix(".prj").write_text(crs.to_wkt(version="WKT1_GDAL"))
+    base.with_suffix(".prj").write_text(target.to_wkt(version="WKT1_GDAL"))
     return shp
 
 
@@ -597,10 +695,10 @@ def wind_field(X: np.ndarray, rows: pd.DataFrame, grid: Grid,
     v = _nearest_fill(v, "wind v")
     u375 = _nearest_fill(
         _reproject_band(np.flipud(u).astype(np.float32), grid.transform,
-                        _CRS_4326, lg, Resampling.average, np.nan), "wind u")
+                        crs(4326), lg, Resampling.average, np.nan), "wind u")
     v375 = _nearest_fill(
         _reproject_band(np.flipud(v).astype(np.float32), grid.transform,
-                        _CRS_4326, lg, Resampling.average, np.nan), "wind v")
+                        crs(4326), lg, Resampling.average, np.nan), "wind v")
 
     speed = np.hypot(u375, v375) * 3.6
     direction = np.degrees(np.arctan2(-u375, -v375)) % 360.0
@@ -731,13 +829,13 @@ def arrival_to_datagrid(tif: Path, grid: Grid, lg: LandscapeGrid,
         src_nodata = src.nodata if src.nodata is not None else NODATA
     arrival = np.full((grid.rows, grid.cols), np.nan, np.float32)
     reproject(band, arrival, src_transform=src_transform, src_crs=src_crs,
-              dst_transform=grid.transform, dst_crs=_CRS_4326,
+              dst_transform=grid.transform, dst_crs=crs(4326),
               resampling=Resampling.nearest, src_nodata=src_nodata,
               dst_nodata=np.nan)
     covered = np.zeros((grid.rows, grid.cols), np.float32)
     reproject(np.ones((lg.rows, lg.cols), np.float32), covered,
               src_transform=lg.transform, src_crs=lg.crs,
-              dst_transform=grid.transform, dst_crs=_CRS_4326,
+              dst_transform=grid.transform, dst_crs=crs(4326),
               resampling=Resampling.nearest)
     arrival = np.where(covered > 0.5,
                        np.where(np.isfinite(arrival), arrival, UNBURNED),

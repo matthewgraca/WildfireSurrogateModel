@@ -1,6 +1,8 @@
 """Unit tests for the MTT baseline builder (pure, offline, no network)."""
 
 import importlib.util
+import math
+import os
 import sys
 from pathlib import Path
 
@@ -72,12 +74,55 @@ def test_window_transform_is_cell_centre_addressed():
 
 def test_projection_probe_round_trips_a_conus_point():
     proj = mb.projection()
+    assert proj.setup == mb._PROJ_SETUP
     x, y = proj.transform(-118.85, 34.79)
     assert np.isfinite([x, y]).all()
     assert x < 0 and y > 0          # EPSG:5070 easting/northing sanity
     lon, lat = proj.to_lonlat(x, y)
     assert lon == pytest.approx(-118.85, abs=1e-6)
     assert lat == pytest.approx(34.79, abs=1e-6)
+
+
+def test_proj_data_resolution_keeps_a_working_inherited_dir(monkeypatch):
+    import pyproj
+    good = pyproj.datadir.get_data_dir()
+    monkeypatch.setenv("PROJ_DATA", good)
+    setup, exported = mb._resolve_proj_data()
+    assert setup == "inherited"
+    assert exported is None            # nothing is rewritten
+    assert os.environ["PROJ_DATA"] == good
+
+
+def test_proj_data_resolution_falls_back_when_inherited_is_unusable(monkeypatch):
+    """Reproduce the Windows shell: inherited PROJ_DATA that cannot project."""
+    import pyproj
+    real = pyproj.Transformer.from_crs
+    good = pyproj.datadir.get_data_dir()
+    monkeypatch.setenv("PROJ_DATA", "/nonexistent/proj")
+    monkeypatch.delenv("PROJ_LIB", raising=False)
+    proj_datadir = pyproj.datadir
+    proj_datadir.set_data_dir(good)      # start from a known-good state
+
+    class _NotFinite:
+        def transform(self, *args):
+            return (math.inf, math.inf)
+
+    def fake_from_crs(crs_from, crs_to, always_xy=False):
+        if os.environ.get("PROJ_DATA") == "/nonexistent/proj":
+            return _NotFinite()
+        return real(crs_from, crs_to, always_xy=always_xy)
+
+    monkeypatch.setattr(pyproj.Transformer, "from_crs",
+                        staticmethod(fake_from_crs))
+    setup, exported = mb._resolve_proj_data()
+    assert setup != "inherited"
+    assert exported is not None
+    assert os.path.isfile(os.path.join(exported, "proj.db"))
+    proj = mb.Projection()
+    x, y = proj.transform(-118.85, 34.79)
+    assert np.isfinite([x, y]).all()
+    lon, lat = proj.to_lonlat(x, y)
+    assert (lon, lat) == pytest.approx((-118.85, 34.79), abs=1e-6)
 
 
 def test_projection_survives_an_always_xy_ignoring_build(monkeypatch):
