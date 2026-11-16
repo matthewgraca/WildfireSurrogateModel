@@ -1,0 +1,882 @@
+"""mtt_baseline - build Minimum Travel Time (MTT) baseline runs from the v5
+wildfire product.
+
+One MTT run per fire, seeded from the product's first observed perimeter
+(polygon), forced by the fire-duration mean of the product's terrain-adjusted
+10 m wind (two ESRI ASCII grids on the landscape grid), on a LANDFIRE
+landscape aggregated from the native 30 m layers to 375 m (majority for
+categorical bands, area mean for continuous bands, circular mean for aspect).
+
+Burn time is compressed to 6 h per 24 h of wall clock, so a fire spanning
+``n`` 12-hour samples gets ``MTT_SIM_TIME = 180*n`` minutes: sample ``k``'s
+label is the arrival field at ``180*(k+1)`` minutes.
+
+MTT itself is a Windows DLL driven by ``runmtt.exe``. This module always
+assembles a run directory; it only executes the binary when a path is given
+(``mtt_exe``). Everything the downstream comparison needs is written per fire:
+``arrival_datagrid.npz`` holds the arrival field on the product's own 0.003 deg
+grid (row 0 = south, -1 = unburned, NaN = outside the landscape), so comparing
+against a sample window is a plain slice + threshold.
+
+Georeferencing contract (verified against the product's own ``elev`` channel:
+reproducing it from LFPS elevation needs this convention and area-average
+resampling, RMSE 0.54 m; the corner convention gives 7.5 m):
+
+* ``lat0``/``lon0`` in ``samples.csv`` are the **cell centres** of the sample
+  window's south-west cell;
+* cell ``(row r from south, col c from west)`` has centre
+  ``(lat0 + r*0.003, lon0 + c*0.003)``;
+* every raster written here is north-up, so the product's south-up arrays are
+  flipped exactly at the raster boundary.
+
+Maps are handled band-by-band; a 90 km fire's 30 m LFPS raster is never fully
+resident.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+# The repo's stray PROJ_LIB/PROJ_DATA (bundled Windows GDAL data) must be
+# neutralized BEFORE any pyproj import, exactly as the farsite tools do.
+for _proj_key in ("PROJ_LIB", "PROJ_DATA"):
+    os.environ.pop(_proj_key, None)
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import rasterio
+from pyproj import Transformer
+from rasterio.crs import CRS
+from rasterio.enums import Resampling
+from rasterio.features import rasterize, shapes as polygonize
+from rasterio.transform import Affine, from_origin
+from rasterio.warp import reproject
+from scipy import ndimage
+from shapely.geometry import MultiPolygon, Polygon, box, shape
+from shapely.ops import unary_union
+
+WIN = 135
+CELL_DEG = 0.003
+RES_M = 375.0
+SRC_RES_M = 30
+EPSG_LANDSCAPE = 5070
+NODATA = -9999
+UNBURNED = -1.0
+MINUTES_PER_STEP = 180      # 12 h wall x 6 burn h / 24 h
+BURN_HOURS_PER_DAY = 6
+WALL_HOURS_PER_STEP = 12
+NONBURNABLE = frozenset({91, 92, 93, 98, 99})   # FBFM40 NB1-NB3, NB8, NB9
+FUEL_MOISTURE_ROW = "0 6 7 8 60 90 16"
+BAND_NAMES = ("elev", "slp_d", "asp", "fbfm40", "cc", "ch", "cbh", "cbd")
+FOLIAR_MOISTURE = 110.0
+SPOT_PROBABILITY = 0.10
+SPOT_DELAY = 0
+TRAVEL_PATH_INTERVAL = 500.0
+NODE_SPREAD_LAT = 6
+NODE_SPREAD_VERT = 4
+PROCESSORS = 8
+
+_T_4326_5070 = Transformer.from_crs(4326, EPSG_LANDSCAPE, always_xy=True)
+_T_5070_4326 = Transformer.from_crs(EPSG_LANDSCAPE, 4326, always_xy=True)
+_CRS_4326 = CRS.from_epsg(4326)
+_CRS_5070 = CRS.from_epsg(EPSG_LANDSCAPE)
+
+
+class MttBuildError(RuntimeError):
+    """A single fire could not be built; the batch continues."""
+
+
+class LandscapeCoverageError(MttBuildError):
+    """The LFPS raster does not cover the whole landscape grid."""
+
+
+# ---------------------------------------------------------------------------
+# georeferencing
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Grid:
+    """The fire's union window on the product's 0.003 deg grid.
+
+    ``lat0``/``lon0`` are the centre of the union grid's south-west cell
+    (row ``row0``, col ``col0`` of the product's per-fire grid).
+    """
+
+    row0: int
+    col0: int
+    rows: int
+    cols: int
+    lat0: float
+    lon0: float
+    res_deg: float = CELL_DEG
+
+    @property
+    def transform(self) -> Affine:
+        return from_origin(self.lon0 - self.res_deg / 2,
+                           self.lat0 + (self.rows - 0.5) * self.res_deg,
+                           self.res_deg, self.res_deg)
+
+
+@dataclass(frozen=True)
+class LandscapeGrid:
+    xmin: float
+    ymin: float
+    xmax: float
+    ymax: float
+    cols: int
+    rows: int
+    res_m: float = RES_M
+
+    @property
+    def transform(self) -> Affine:
+        return from_origin(self.xmin, self.ymax, self.res_m, self.res_m)
+
+    @property
+    def crs(self) -> CRS:
+        return _CRS_5070
+
+
+@dataclass(frozen=True)
+class WindResult:
+    speed: np.ndarray       # int32 (rows, cols), km/h @ 10 m, north-up
+    direction: np.ndarray   # int32 (rows, cols), azimuth degrees, north-up
+    mean_speed_kmh: float
+    mean_dir_deg: float
+    min_kmh: int
+    max_kmh: int
+    source: str
+
+
+def json_default(value):
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"not JSON serializable: {type(value).__name__}")
+
+
+def union_grid(rows: pd.DataFrame) -> Grid:
+    """Union of every sample window of one fire, on the product's grid."""
+    if len(rows) == 0:
+        raise MttBuildError("fire has no samples")
+    r0 = int(rows["row0"].min())
+    c0 = int(rows["col0"].min())
+    n_rows = int(rows["row0"].max()) - r0 + WIN
+    n_cols = int(rows["col0"].max()) - c0 + WIN
+    first = rows.iloc[0]
+    lat0 = float(first["lat0"]) + (r0 - int(first["row0"])) * CELL_DEG
+    lon0 = float(first["lon0"]) + (c0 - int(first["col0"])) * CELL_DEG
+    for row in rows.itertuples():
+        la = float(row.lat0) + (r0 - int(row.row0)) * CELL_DEG
+        lo = float(row.lon0) + (c0 - int(row.col0)) * CELL_DEG
+        if abs(la - lat0) > 5e-5 or abs(lo - lon0) > 5e-5:
+            raise MttBuildError(
+                f"sample windows disagree on the fire grid: lat {la} vs {lat0}, "
+                f"lon {lo} vs {lon0} (samples.csv stores 5 decimals)")
+    return Grid(row0=r0, col0=c0, rows=n_rows, cols=n_cols, lat0=lat0, lon0=lon0)
+
+
+def window_transform(row) -> Affine:
+    """North-up transform of one sample's 135x135 window (cell-centre addressed)."""
+    return from_origin(float(row["lon0"]) - CELL_DEG / 2,
+                       float(row["lat0"]) + (WIN - 0.5) * CELL_DEG,
+                       CELL_DEG, CELL_DEG)
+
+
+def window_origin(grid: Grid, row) -> tuple[int, int]:
+    """Top-left (south-up) offset of a sample window inside the union grid."""
+    return int(row["row0"]) - grid.row0, int(row["col0"]) - grid.col0
+
+
+def _densified_bbox(w: float, s: float, e: float, n: float,
+                    k: int = 101) -> list[tuple[float, float]]:
+    pts = []
+    for i in range(k):
+        f = i / (k - 1)
+        pts.append((w + (e - w) * f, s))
+        pts.append((w + (e - w) * f, n))
+        pts.append((w, s + (n - s) * f))
+        pts.append((e, s + (n - s) * f))
+    return pts
+
+
+def landscape_grid(grid: Grid, res_m: float = RES_M,
+                   pad_cells: int = 1) -> LandscapeGrid:
+    """375 m EPSG:5070 grid covering the union window plus ``pad_cells``."""
+    t = grid.transform
+    west = t.c - pad_cells * grid.res_deg
+    north = t.f + pad_cells * grid.res_deg
+    east = t.c + (grid.cols + pad_cells) * grid.res_deg
+    south = t.f - (grid.rows + pad_cells) * grid.res_deg
+    xs, ys = [], []
+    for lon, lat in _densified_bbox(west, south, east, north):
+        x, y = _T_4326_5070.transform(lon, lat)
+        xs.append(x)
+        ys.append(y)
+    xmin = math.floor(min(xs) / res_m) * res_m
+    xmax = math.ceil(max(xs) / res_m) * res_m
+    ymin = math.floor(min(ys) / res_m) * res_m
+    ymax = math.ceil(max(ys) / res_m) * res_m
+    cols = int(round((xmax - xmin) / res_m))
+    rows = int(round((ymax - ymin) / res_m))
+    if cols <= 0 or rows <= 0:
+        raise MttBuildError(f"degenerate landscape grid {cols}x{rows}")
+    return LandscapeGrid(xmin=xmin, ymin=ymin, xmax=xmax, ymax=ymax,
+                         cols=cols, rows=rows, res_m=res_m)
+
+
+def bbox_4326(lg: LandscapeGrid, pad_deg: float = 0.01) -> str:
+    """LFPS ``W S E N`` bbox of the landscape grid, padded in degrees."""
+    lons, lats = _T_5070_4326.transform(
+        *_zip_pts(_densified_bbox(lg.xmin, lg.ymin, lg.xmax, lg.ymax)))
+    w = float(min(lons)) - pad_deg
+    s = float(min(lats)) - pad_deg
+    e = float(max(lons)) + pad_deg
+    n = float(max(lats)) + pad_deg
+    return f"{w:.6f} {s:.6f} {e:.6f} {n:.6f}"
+
+
+def _zip_pts(pts: Iterable[tuple[float, float]]) -> tuple[list[float], list[float]]:
+    xs, ys = [], []
+    for x, y in pts:
+        xs.append(x)
+        ys.append(y)
+    return xs, ys
+
+
+def lfps_version(fires_row, override: str | None = None) -> tuple[str, str]:
+    """``(requested, used)`` LANDFIRE release year for one fire.
+
+    ``override`` (a year) wins; otherwise the fire's ``landfire_fuels`` column
+    (``"LF2016"`` -> ``"2016"``), falling back to 2024 when it is missing.
+    """
+    if override and str(override).lower() != "auto":
+        return str(override), str(override)
+    raw = str(fires_row.get("landfire_fuels") or "").strip()
+    m = re.fullmatch(r"LF(\d{4})", raw)
+    if not m:
+        return "auto", "2024"
+    return raw, m.group(1)
+
+
+# ---------------------------------------------------------------------------
+# LFPS landscape (30 m)
+# ---------------------------------------------------------------------------
+def fetch_landscape(fires_dir: Path, bbox: str, email: str, version: str,
+                    farsite_repo: Path, tools_python: str | None = None,
+                    max_wait: int = 900) -> Path:
+    """Download the 8-band 30 m LFPS landscape; skip when already cached."""
+    out = Path(fires_dir) / "landscape30"
+    tif = out.with_suffix(".tif")
+    if tif.exists():
+        return tif
+    if not email:
+        raise MttBuildError(
+            "an LFPS requester email is required to fetch a landscape "
+            "(--email or $LANDFIRE_EMAIL)")
+    argv = [tools_python or sys.executable, "tools/ingest_landscape.py",
+            "--bbox", bbox, "--email", email,
+            "--version", version, "--fuel-model", "fbfm40",
+            "--resolution", str(SRC_RES_M),
+            "--out", str(out), "--max-wait", str(max_wait)]
+    proc = subprocess.run(argv, cwd=str(farsite_repo), capture_output=True,
+                          text=True)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+        raise MttBuildError(
+            f"ingest_landscape failed (rc={proc.returncode}): {' | '.join(tail)}")
+    if not tif.exists():
+        raise MttBuildError(f"ingest_landscape produced no {tif.name}")
+    return tif
+
+
+# ---------------------------------------------------------------------------
+# 30 m -> 375 m aggregation
+# ---------------------------------------------------------------------------
+def _half_up(a: np.ndarray) -> np.ndarray:
+    return np.floor(a + 0.5)
+
+
+def _to_int(a: np.ndarray, nodata: int = NODATA) -> np.ndarray:
+    fine = np.isfinite(a)
+    out = np.full(a.shape, nodata, np.int32)
+    out[fine] = _half_up(a[fine]).astype(np.int32)
+    return out
+
+
+def _reproject_band(src: np.ndarray, src_transform: Affine, src_crs: CRS,
+                    lg: LandscapeGrid, resampling: Resampling,
+                    src_nodata) -> np.ndarray:
+    dst = np.full((lg.rows, lg.cols), np.nan, np.float32)
+    reproject(src, dst, src_transform=src_transform, src_crs=src_crs,
+              dst_transform=lg.transform, dst_crs=lg.crs,
+              resampling=resampling, src_nodata=src_nodata,
+              dst_nodata=np.nan)
+    return dst
+
+
+def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path) -> None:
+    """Aggregate the LFPS 30 m stack onto the 375 m landscape grid.
+
+    Categorical bands (fuel model) take the most abundant source category,
+    continuous bands the area mean, aspect the circular mean. LFPS already
+    emits LCP units (elev m, slope deg, cc %, ch/cbh m*10, cbd kg/m3*100), so
+    no scaling is applied.
+    """
+    with rasterio.open(src30) as src:
+        descs = tuple(src.descriptions)
+        if descs != BAND_NAMES:
+            raise MttBuildError(
+                f"unexpected LFPS band order {descs}; expected {BAND_NAMES}")
+        if src.crs is None or src.crs.to_epsg() != EPSG_LANDSCAPE:
+            raise MttBuildError(f"LFPS CRS {src.crs} is not EPSG:{EPSG_LANDSCAPE}")
+        nodata = src.nodata if src.nodata is not None else NODATA
+        out = np.full((8, lg.rows, lg.cols), NODATA, np.int32)
+        for i in (1, 2, 4, 5, 6, 7, 8):
+            resampling = Resampling.mode if i == 4 else Resampling.average
+            band = src.read(i).astype(np.float32)
+            out[i - 1] = _to_int(
+                _reproject_band(band, src.transform, src.crs, lg, resampling,
+                                nodata))
+        asp = src.read(3).astype(np.float32)
+        valid = (asp >= 0) & (asp != nodata)
+        sin_b = np.where(valid, np.sin(np.radians(np.where(valid, asp, 0.0))),
+                         np.nan).astype(np.float32)
+        cos_b = np.where(valid, np.cos(np.radians(np.where(valid, asp, 0.0))),
+                         np.nan).astype(np.float32)
+        sin375 = _reproject_band(sin_b, src.transform, src.crs, lg,
+                                 Resampling.average, np.nan)
+        cos375 = _reproject_band(cos_b, src.transform, src.crs, lg,
+                                 Resampling.average, np.nan)
+        mag = np.hypot(sin375, cos375)
+        deg = np.degrees(np.arctan2(sin375, cos375)) % 360.0
+        finite = np.isfinite(mag)
+        rounded = _half_up(np.where(finite, deg, 0.0)).astype(np.int32) % 360
+        # -1 = flat (no aspect); -9999 = no LFPS source for this cell.
+        out[2] = np.where(finite, np.where(mag > 1e-6, rounded, -1),
+                          NODATA).astype(np.int32)
+
+    blank = (out == NODATA).all(axis=0)
+    if blank.any():
+        raise LandscapeCoverageError(
+            f"{int(blank.sum())} landscape cells have no LFPS source")
+
+    profile = {
+        "driver": "GTiff", "height": lg.rows, "width": lg.cols, "count": 8,
+        "dtype": "int32", "crs": lg.crs, "transform": lg.transform,
+        "nodata": NODATA, "compress": "deflate",
+    }
+    with rasterio.open(dst, "w", **profile) as sink:
+        sink.write(out)
+        for i, name in enumerate(BAND_NAMES, 1):
+            sink.set_band_description(i, name)
+
+
+# ---------------------------------------------------------------------------
+# ignition
+# ---------------------------------------------------------------------------
+def ignition_geometry(X0: np.ndarray, win_transform: Affine):
+    """Observed first-frame perimeter (channel 0) as an EPSG:4326 polygon."""
+    mask = np.flipud(X0[:, :, 0] > 0.5).astype("uint8")
+    polys = [shape(geom) for geom, value in
+             polygonize(mask, transform=win_transform, connectivity=4)
+             if value == 1]
+    if not polys:
+        raise MttBuildError("empty_ignition: sample 0 has no burned cells")
+    return unary_union(polys)
+
+
+def polygonal(geom):
+    """Keep only the polygonal parts of ``geom`` (None when there are none).
+
+    Clipping a polygon against the landscape box can yield a GeometryCollection
+    holding boundary lines; a shapefile is single-typed, so the lines must go.
+    """
+    if geom is None or geom.is_empty:
+        return None
+    parts: list[Polygon] = []
+    if isinstance(geom, Polygon):
+        parts = [geom]
+    elif isinstance(geom, MultiPolygon):
+        parts = list(geom.geoms)
+    else:
+        for part in getattr(geom, "geoms", []):
+            if isinstance(part, Polygon):
+                parts.append(part)
+            elif isinstance(part, MultiPolygon):
+                parts.extend(part.geoms)
+    if not parts:
+        return None
+    merged = unary_union(parts)
+    return None if merged.is_empty else merged
+
+
+def to_landscape_crs(geom, lg: LandscapeGrid):
+    """Reproject to EPSG:5070 and clip to the landscape."""
+    gdf = gpd.GeoDataFrame(geometry=[geom], crs="EPSG:4326").to_crs(
+        EPSG_LANDSCAPE)
+    clipped = polygonal(gdf.geometry.iloc[0].intersection(
+        box(lg.xmin, lg.ymin, lg.xmax, lg.ymax)))
+    if clipped is None:
+        raise MttBuildError("ignition_outside_landscape")
+    return clipped
+
+
+def ignition_cells(geom, lg: LandscapeGrid) -> np.ndarray:
+    """Boolean (rows, cols) mask of the landscape cells the ignition covers."""
+    burned = rasterize([(geom, 1)], out_shape=(lg.rows, lg.cols),
+                       transform=lg.transform, fill=0, dtype="uint8",
+                       all_touched=False)
+    return burned == 1
+
+
+def burnable_cells(cells: np.ndarray, fuel: np.ndarray) -> int:
+    return int((cells & ~np.isin(fuel, list(NONBURNABLE))
+                & (fuel != NODATA)).sum())
+
+
+def write_ignition_shp(base: Path, geom, crs: CRS = _CRS_5070) -> Path:
+    """Write the ignition polygon shapefile (``ENTITY``/``VALUE`` fields).
+
+    The ``.prj`` is rewritten as WKT1_GDAL: the MTT/FARSITE DLL's embedded GDAL
+    rejects WKT2 (``GEOGCRS``/``ENSEMBLE``) with ``missing , or ]``, the same fix
+    ``farsite-docker/tools/calfire_ignition.py`` applies to its ignition seed.
+    """
+    base = Path(base)
+    gdf = gpd.GeoDataFrame({"ENTITY": [0], "VALUE": [0]}, geometry=[geom],
+                           crs=crs)
+    shp = base.with_suffix(".shp")
+    gdf.to_file(shp, driver="ESRI Shapefile")
+    base.with_suffix(".prj").write_text(crs.to_wkt(version="WKT1_GDAL"))
+    return shp
+
+
+# ---------------------------------------------------------------------------
+# wind field
+# ---------------------------------------------------------------------------
+def _nearest_fill(a: np.ndarray, what: str) -> np.ndarray:
+    missing = ~np.isfinite(a)
+    if not missing.any():
+        return a
+    if missing.all():
+        raise MttBuildError(f"{what} has no valid cells")
+    idx = ndimage.distance_transform_edt(missing, return_distances=False,
+                                         return_indices=True)
+    filled = a.copy()
+    filled[missing] = filled[tuple(idx[:, missing])]
+    return filled
+
+
+def wind_field(X: np.ndarray, rows: pd.DataFrame, grid: Grid,
+               lg: LandscapeGrid, channel_index: dict[str, int]) -> WindResult:
+    """Fire-duration mean wind on the landscape grid, in km/h @ 10 m."""
+    ix_u, ix_v = channel_index["wn_u10"], channel_index["wn_v10"]
+    source = "windninja"
+    if not (np.isfinite(X[:, :, :, ix_u]).any()
+            and np.isfinite(X[:, :, :, ix_v]).any()):
+        ix_u, ix_v = channel_index["u10"], channel_index["v10"]
+        source = "hrrr"
+
+    u = np.zeros((grid.rows, grid.cols), np.float64)
+    v = np.zeros_like(u)
+    count = np.zeros((grid.rows, grid.cols), np.int32)
+    for k in range(len(rows)):
+        dr, dc = window_origin(grid, rows.iloc[k])
+        u[dr:dr + WIN, dc:dc + WIN] += X[k, :, :, ix_u]
+        v[dr:dr + WIN, dc:dc + WIN] += X[k, :, :, ix_v]
+        count[dr:dr + WIN, dc:dc + WIN] += 1
+    u = np.where(count > 0, u / np.maximum(count, 1), np.nan)
+    v = np.where(count > 0, v / np.maximum(count, 1), np.nan)
+
+    u = _nearest_fill(u, "wind u")
+    v = _nearest_fill(v, "wind v")
+    u375 = _nearest_fill(
+        _reproject_band(np.flipud(u).astype(np.float32), grid.transform,
+                        _CRS_4326, lg, Resampling.average, np.nan), "wind u")
+    v375 = _nearest_fill(
+        _reproject_band(np.flipud(v).astype(np.float32), grid.transform,
+                        _CRS_4326, lg, Resampling.average, np.nan), "wind v")
+
+    speed = np.hypot(u375, v375) * 3.6
+    direction = np.degrees(np.arctan2(-u375, -v375)) % 360.0
+    speed_int = _half_up(speed).astype(np.int32)
+    # A cell whose mean wind rounds to 0 would act as a de-facto barrier in MTT.
+    speed_int = np.where((speed > 0) & (speed_int == 0), 1, speed_int)
+    dir_int = _half_up(direction).astype(np.int32) % 360
+    mean_speed = float(np.hypot(u375.mean(), v375.mean()) * 3.6)
+    mean_dir = float(np.degrees(np.arctan2(-u375.mean(), -v375.mean())) % 360.0)
+    return WindResult(speed=speed_int, direction=dir_int,
+                      mean_speed_kmh=mean_speed, mean_dir_deg=mean_dir,
+                      min_kmh=int(speed_int.min()), max_kmh=int(speed_int.max()),
+                      source=source)
+
+
+def write_wind_asc(path: Path, arr: np.ndarray, lg: LandscapeGrid) -> Path:
+    """Write an ESRI ASCII grid the FlamMap core readers accept.
+
+    The readers tokenize on TABS and need CRLF plus ``%.2f`` cells; a
+    space-separated/LF grid fails at grid creation.
+    """
+    path = Path(path)
+    with open(path, "w", newline="") as f:
+        f.write(f"ncols\t{lg.cols}\r\n")
+        f.write(f"nrows\t{lg.rows}\r\n")
+        f.write(f"xllcorner\t{lg.xmin:.6f}\r\n")
+        f.write(f"yllcorner\t{lg.ymin:.6f}\r\n")
+        f.write(f"cellsize\t{lg.res_m:.6f}\r\n")
+        f.write(f"NODATA_value\t{float(NODATA):.6f}\r\n")
+        for row in arr:
+            f.write("\t".join(f"{float(value):.2f}" for value in row) + "\t\r\n")
+    path.with_suffix(".prj").write_text(lg.crs.to_wkt(version="WKT1_GDAL"))
+    return path
+
+
+# ---------------------------------------------------------------------------
+# MTT inputs / command / execution
+# ---------------------------------------------------------------------------
+def mtt_inputs_text(*, sim_minutes: int, wind_speed: int, wind_dir: int,
+                    speed_asc: Path, dir_asc: Path, seed: int,
+                    res_m: float = RES_M, processors: int = PROCESSORS) -> str:
+    lines = [
+        "ShortTerm-Inputs-File-Version-1",
+        "",
+        "FUEL_MOISTURES_DATA: 1",
+        FUEL_MOISTURE_ROW,
+        "",
+        f"WIND_SPEED: {wind_speed}",
+        f"WIND_DIRECTION: {wind_dir}",
+        "WIND_SPEED_UNITS: 1",
+        f"GRIDDED_WIND_SPEED_FILE: {Path(speed_asc).resolve()}",
+        f"GRIDDED_WINDS_DIRECTION_FILE: {Path(dir_asc).resolve()}",
+        "GRIDDED_WINDS_GENERATE: No",
+        f"FOLIAR_MOISTURE_CONTENT: {FOLIAR_MOISTURE:.1f}",
+        "CROWN_FIRE_METHOD: Finney",
+        f"NUMBER_PROCESSORS: {processors}",
+        f"SPOTTING_SEED: {seed}",
+        "",
+        f"MTT_RESOLUTION: {res_m:.1f}",
+        f"MTT_SIM_TIME: {sim_minutes}",
+        f"MTT_TRAVEL_PATH_INTERVAL: {TRAVEL_PATH_INTERVAL:.1f}",
+        f"MTT_SPOT_PROBABILITY: {SPOT_PROBABILITY:.2f}",
+        f"MTT_SPOT_DELAY: {SPOT_DELAY}",
+        "MTT_FILL_BARRIERS: 0",
+        f"NodeSpreadNumLat: {NODE_SPREAD_LAT}",
+        f"NodeSpreadNumVert: {NODE_SPREAD_VERT}",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def write_inputs(path: Path, **kwargs) -> Path:
+    path = Path(path)
+    path.write_text(mtt_inputs_text(**kwargs), newline="")
+    return path
+
+
+def write_cmd(path: Path, lcp: Path, inputs: Path, ignition: Path,
+              out_base: Path) -> Path:
+    line = " ".join([str(Path(lcp).resolve()), str(Path(inputs).resolve()),
+                     str(Path(ignition).resolve()), "0",
+                     str(Path(out_base).resolve()), "2"])
+    path = Path(path)
+    path.write_text(line + "\r\n", newline="")
+    return path
+
+
+def mtt_env(bin_dir: Path) -> dict[str, str]:
+    """SetEnv.bat's contract, as an environment for the MTT subprocess."""
+    bin_dir = Path(bin_dir)
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env["GDAL_DATA"] = str(bin_dir / "share" / "gdal-data")
+    env["PROJ_LIB"] = str(bin_dir / "share" / "proj")
+    env["WINDNINJA_DATA"] = str(bin_dir / "share" / "windninja-data")
+    return env
+
+
+def run_mtt(exe: Path, cmd: Path, cwd: Path, bin_dir: Path,
+            log_path: Path) -> int:
+    proc = subprocess.run([str(Path(exe)), str(Path(cmd))], cwd=str(cwd),
+                          env=mtt_env(bin_dir), capture_output=True, text=True)
+    log = (proc.stdout or "") + (proc.stderr or "")
+    Path(log_path).write_text(log, newline="")
+    return proc.returncode
+
+
+# ---------------------------------------------------------------------------
+# arrival field -> the product's grid
+# ---------------------------------------------------------------------------
+def arrival_to_datagrid(tif: Path, grid: Grid, lg: LandscapeGrid,
+                        dst: Path) -> dict[str, Any]:
+    """Resample the arrival raster onto the product grid and save it.
+
+    ``arrival`` is float32 ``(union_rows, union_cols)`` minutes with row 0 =
+    south, ``-1`` for not burned and ``NaN`` for cells outside the landscape.
+    """
+    with rasterio.open(tif) as src:
+        band = src.read(1).astype(np.float32)
+        src_transform = src.transform
+        src_crs = src.crs
+        src_nodata = src.nodata if src.nodata is not None else NODATA
+    arrival = np.full((grid.rows, grid.cols), np.nan, np.float32)
+    reproject(band, arrival, src_transform=src_transform, src_crs=src_crs,
+              dst_transform=grid.transform, dst_crs=_CRS_4326,
+              resampling=Resampling.nearest, src_nodata=src_nodata,
+              dst_nodata=np.nan)
+    covered = np.zeros((grid.rows, grid.cols), np.float32)
+    reproject(np.ones((lg.rows, lg.cols), np.float32), covered,
+              src_transform=lg.transform, src_crs=lg.crs,
+              dst_transform=grid.transform, dst_crs=_CRS_4326,
+              resampling=Resampling.nearest)
+    arrival = np.where(covered > 0.5,
+                       np.where(np.isfinite(arrival), arrival, UNBURNED),
+                       np.nan).astype(np.float32)
+    # A fire on the landscape's outer ring was truncated by the landscape
+    # extent, not converged: count it on the source raster, before resampling.
+    burned = band >= 0
+    edge = int(burned[0, :].sum() + burned[-1, :].sum()
+               + burned[1:-1, 0].sum() + burned[1:-1, -1].sum())
+    np.savez_compressed(Path(dst), arrival=np.flipud(arrival),
+                        lat0=grid.lat0, lon0=grid.lon0,
+                        res_deg=grid.res_deg, orientation="row0=south")
+    return {"path": str(dst), "unburned": UNBURNED, "outside": None,
+            "edge_burn_cells": edge}
+
+
+# ---------------------------------------------------------------------------
+# per-fire orchestration
+# ---------------------------------------------------------------------------
+def load_fire(real_data: Path, fire_id: str) -> tuple[np.ndarray, np.ndarray,
+                                                      pd.DataFrame]:
+    npz = Path(real_data) / "samples" / f"{fire_id}.npz"
+    if not npz.exists():
+        raise MttBuildError(f"missing sample file {npz}")
+    with np.load(npz) as z:
+        X, y = z["X"], z["y"]
+    samples = pd.read_csv(Path(real_data) / "samples.csv")
+    samples = samples[samples["fire_id"].astype(str) == fire_id]
+    samples = samples.sort_values("step").reset_index(drop=True)
+    if len(samples) != len(X):
+        raise MttBuildError(
+            f"samples.csv has {len(samples)} rows for {fire_id}, npz has {len(X)}")
+    return X, y, samples
+
+
+def channel_index(real_data: Path) -> dict[str, int]:
+    chans = json.loads((Path(real_data) / "channels.json").read_text())
+    return {c["name"]: int(c["index"]) for c in chans}
+
+
+def _fingerprint(*, fire_id: str, split: str, res_m: float, version: str,
+                 grid: Grid, n_samples: int, sim_minutes: int,
+                 seed: int) -> dict[str, Any]:
+    return {
+        "resolution": float(res_m),
+        "landfire_version": version,
+        "fuel_model": "fbfm40",
+        "split": split,
+        "n_samples": int(n_samples),
+        "union": {"row0": grid.row0, "col0": grid.col0, "rows": grid.rows,
+                  "cols": grid.cols, "lat0": grid.lat0, "lon0": grid.lon0,
+                  "res_deg": grid.res_deg},
+        "mtt": {"sim_minutes": int(sim_minutes),
+                "spot_probability": SPOT_PROBABILITY,
+                "spotting_seed": int(seed),
+                "foliar": FOLIAR_MOISTURE,
+                "crown": "Finney",
+                "fuel_moisture_row": FUEL_MOISTURE_ROW,
+                "travel_interval": TRAVEL_PATH_INTERVAL,
+                "lat": NODE_SPREAD_LAT, "vert": NODE_SPREAD_VERT,
+                "processors": PROCESSORS},
+        "fire_id": fire_id,
+    }
+
+
+def _cached(fire_dir: Path, fingerprint: dict[str, Any]) -> dict[str, Any] | None:
+    marker = Path(fire_dir) / "build.json"
+    if not marker.exists():
+        return None
+    try:
+        payload = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        return None
+    if payload.get("fingerprint") != fingerprint:
+        return None
+    entry = payload.get("entry") or {}
+    if entry.get("status") == "failed":
+        return None
+    return entry
+
+
+def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
+               split: str, email: str | None, landfire_version: str | None,
+               farsite_repo: Path, tools_python: str,
+               mtt_exe: Path | None, mtt_bin_dir: Path,
+               force: bool = False, res_m: float = RES_M) -> dict[str, Any]:
+    """Assemble (and optionally run) the MTT baseline for one fire."""
+
+    real_data = Path(real_data)
+    fire_dir = Path(out_root) / "fires" / fire_id
+    fire_dir.mkdir(parents=True, exist_ok=True)
+
+    X, _y, samples = load_fire(real_data, fire_id)
+    grid = union_grid(samples)
+    lg = landscape_grid(grid, res_m)
+    n_samples = len(samples)
+    sim_minutes = MINUTES_PER_STEP * n_samples
+    seed = zlib.crc32(fire_id.encode()) & 0x7FFFFFFF
+    requested, version = lfps_version(fires_row, landfire_version)
+
+    fingerprint = _fingerprint(fire_id=fire_id, split=split, res_m=res_m,
+                               version=version, grid=grid, n_samples=n_samples,
+                               sim_minutes=sim_minutes, seed=seed)
+    if not force:
+        cached = _cached(fire_dir, fingerprint)
+        if cached is not None:
+            entry = dict(cached)
+            entry["previous_status"] = entry.get("status")
+            entry["status"] = "cached"
+            return entry
+
+    paths = {
+        "landscape30": fire_dir / "landscape30.tif",
+        "landscape": fire_dir / "landscape_375m.tif",
+        "ignition": fire_dir / "ignition.shp",
+        "speed_asc": fire_dir / "wind_speed.asc",
+        "dir_asc": fire_dir / "wind_dir.asc",
+        "inputs": fire_dir / "mtt_inputs.txt",
+        "cmd": fire_dir / "mtt_cmd.txt",
+        "out_base": fire_dir / "mtt",
+        "arrival": fire_dir / "mtt_MTT_ArrivalTime.tif",
+        "datagrid": fire_dir / "arrival_datagrid.npz",
+        "runlog": fire_dir / "mtt_run.log",
+    }
+
+    pad = 0.01
+    fetched = fetch_landscape(fire_dir, bbox_4326(lg, pad), email or "",
+                              version, farsite_repo, tools_python)
+    try:
+        aggregate_landscape(fetched, lg, paths["landscape"])
+    except LandscapeCoverageError:
+        # One retry with a larger LFPS AOI before declaring the fire failed.
+        for stale in (paths["landscape30"], Path(str(fetched) + ".aux.xml")):
+            Path(stale).unlink(missing_ok=True)
+        fetched = fetch_landscape(fire_dir, bbox_4326(lg, 0.03), email or "",
+                                  version, farsite_repo, tools_python)
+        aggregate_landscape(fetched, lg, paths["landscape"])
+
+    geom = to_landscape_crs(
+        ignition_geometry(X[0], window_transform(samples.iloc[0])), lg)
+    write_ignition_shp(paths["ignition"].with_suffix(""), geom)
+    cells = ignition_cells(geom, lg)
+    with rasterio.open(paths["landscape"]) as src:
+        fuel = src.read(4)
+    n_burnable = burnable_cells(cells, fuel)
+    area_km2 = float(geom.area / 1e6)
+
+    entry: dict[str, Any] = {
+        "status": "assembled",
+        "error": None,
+        "data": {
+            "n_samples": n_samples,
+            "t_first": str(samples.iloc[0]["t_input"]),
+            "t_last": str(samples.iloc[-1]["t_label"]),
+            "wall_hours": WALL_HOURS_PER_STEP * n_samples,
+            "sim_minutes": sim_minutes,
+            "union_row0": grid.row0,
+            "union_col0": grid.col0,
+            "union_rows": grid.rows,
+            "union_cols": grid.cols,
+            "lat0": grid.lat0,
+            "lon0": grid.lon0,
+            "res_deg": grid.res_deg,
+        },
+        "landfire": {"version": version, "requested_version": requested,
+                     "bbox": bbox_4326(lg, pad), "source_res_m": SRC_RES_M},
+        "landscape": {"path": str(paths["landscape"]), "crs": "EPSG:5070",
+                      "res_m": lg.res_m, "rows": lg.rows, "cols": lg.cols,
+                      "xmin": lg.xmin, "ymin": lg.ymin, "xmax": lg.xmax,
+                      "ymax": lg.ymax,
+                      "transform": list(lg.transform)[:6]},
+        "ignition": {"path": str(paths["ignition"]),
+                     "cells_375m": int(cells.sum()),
+                     "burnable_cells_375m": n_burnable,
+                     "area_km2": area_km2},
+        "wind": None,
+        "run": {"inputs": str(paths["inputs"]), "cmd": str(paths["cmd"]),
+                "out_base": str(paths["out_base"]),
+                "arrival_tif": str(paths["arrival"]), "rc": None},
+        "arrival_datagrid": None,
+        "edge_burn_cells": None,
+    }
+
+    if n_burnable == 0:
+        entry["status"] = "skipped_no_burnable_ignition"
+        entry["error"] = (
+            "the observed first-frame perimeter covers no burnable 375 m cell; "
+            "MTT would abort with 'No fire on landscape'")
+        _write_build(fire_dir, fingerprint, entry)
+        return entry
+
+    wind = wind_field(X, samples, grid, lg, channel_index(real_data))
+    write_wind_asc(paths["speed_asc"], wind.speed, lg)
+    write_wind_asc(paths["dir_asc"], wind.direction, lg)
+    entry["wind"] = {
+        "speed_asc": str(paths["speed_asc"]), "dir_asc": str(paths["dir_asc"]),
+        "source": wind.source,
+        "mean_speed_kmh": wind.mean_speed_kmh,
+        "mean_dir_deg": wind.mean_dir_deg,
+        "min_kmh": wind.min_kmh, "max_kmh": wind.max_kmh,
+    }
+    write_inputs(paths["inputs"], sim_minutes=sim_minutes,
+                 wind_speed=int(round(wind.mean_speed_kmh)),
+                 wind_dir=int(round(wind.mean_dir_deg)) % 360,
+                 speed_asc=paths["speed_asc"], dir_asc=paths["dir_asc"],
+                 seed=seed, res_m=res_m)
+    write_cmd(paths["cmd"], paths["landscape"], paths["inputs"],
+              paths["ignition"], paths["out_base"])
+
+    if mtt_exe is not None:
+        rc = run_mtt(mtt_exe, paths["cmd"], fire_dir, mtt_bin_dir,
+                     paths["runlog"])
+        entry["run"]["rc"] = rc
+        if rc != 0:
+            entry["status"] = "failed"
+            entry["error"] = f"runmtt exited {rc}; see {paths['runlog'].name}"
+        elif not paths["arrival"].exists():
+            entry["status"] = "failed"
+            entry["error"] = f"runmtt produced no {paths['arrival'].name}"
+        else:
+            with rasterio.open(paths["arrival"]) as src:
+                burned = src.read(1) >= 0
+            if not burned.any():
+                entry["status"] = "failed"
+                entry["error"] = "arrival grid has no burned cell"
+            else:
+                info = arrival_to_datagrid(paths["arrival"], grid, lg,
+                                           paths["datagrid"])
+                entry["arrival_datagrid"] = {
+                    "path": info["path"], "unburned": UNBURNED,
+                    "outside": None}
+                entry["edge_burn_cells"] = info["edge_burn_cells"]
+                entry["status"] = "ok"
+
+    _write_build(fire_dir, fingerprint, entry)
+    return entry
+
+
+def _write_build(fire_dir: Path, fingerprint: dict[str, Any],
+                 entry: dict[str, Any]) -> None:
+    payload = {"fingerprint": fingerprint, "entry": entry}
+    (Path(fire_dir) / "build.json").write_text(
+        json.dumps(payload, indent=2, default=json_default) + "\n")
