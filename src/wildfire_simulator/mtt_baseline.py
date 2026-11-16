@@ -41,6 +41,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -605,12 +606,19 @@ def mtt_env(bin_dir: Path) -> dict[str, str]:
 
 
 def run_mtt(exe: Path, cmd: Path, cwd: Path, bin_dir: Path,
-            log_path: Path) -> int:
+            log_path: Path) -> tuple[int, float]:
+    """Run one MTT simulation; return ``(returncode, wall_seconds)``.
+
+    The clock covers the ``runmtt`` subprocess only - no landscape ingest,
+    aggregation, ignition or wind preparation.
+    """
+    started = time.perf_counter()
     proc = subprocess.run([str(Path(exe)), str(Path(cmd))], cwd=str(cwd),
                           env=mtt_env(bin_dir), capture_output=True, text=True)
+    seconds = time.perf_counter() - started
     log = (proc.stdout or "") + (proc.stderr or "")
     Path(log_path).write_text(log, newline="")
-    return proc.returncode
+    return proc.returncode, seconds
 
 
 # ---------------------------------------------------------------------------
@@ -815,7 +823,8 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         "wind": None,
         "run": {"inputs": str(paths["inputs"]), "cmd": str(paths["cmd"]),
                 "out_base": str(paths["out_base"]),
-                "arrival_tif": str(paths["arrival"]), "rc": None},
+                "arrival_tif": str(paths["arrival"]), "rc": None,
+                "seconds": None},
         "arrival_datagrid": None,
         "edge_burn_cells": None,
     }
@@ -847,9 +856,10 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
               paths["ignition"], paths["out_base"])
 
     if mtt_exe is not None:
-        rc = run_mtt(mtt_exe, paths["cmd"], fire_dir, mtt_bin_dir,
-                     paths["runlog"])
+        rc, seconds = run_mtt(mtt_exe, paths["cmd"], fire_dir, mtt_bin_dir,
+                              paths["runlog"])
         entry["run"]["rc"] = rc
+        entry["run"]["seconds"] = round(seconds, 3)
         if rc != 0:
             entry["status"] = "failed"
             entry["error"] = f"runmtt exited {rc}; see {paths['runlog'].name}"

@@ -1,6 +1,7 @@
 """Unit tests for the MTT baseline builder (pure, offline, no network)."""
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -336,6 +337,43 @@ def test_ignition_shapefile_fields(tmp_path):
     assert gdf.geometry.iloc[0].area == pytest.approx(1e6)
     assert list(gdf.columns[:2]) == ["ENTITY", "VALUE"]
     assert (tmp_path / "ignition.prj").read_text().startswith("PROJCS[")
+
+
+def test_run_mtt_records_wall_seconds(tmp_path):
+    # `run_mtt` invokes [exe, cmd]; a Python script as the command file makes
+    # the subprocess a real, timed child without needing the MTT binary.
+    script = tmp_path / "fake_mtt.py"
+    script.write_text("import time\nprint('running')\ntime.sleep(0.05)\n")
+    rc, seconds = mb.run_mtt(Path(sys.executable), script, tmp_path,
+                             tmp_path, tmp_path / "run.log")
+    assert rc == 0
+    assert seconds >= 0.05
+    assert "running" in (tmp_path / "run.log").read_text()
+
+
+def test_timing_summary_and_csv(tmp_path):
+    cli = _cli()
+    man = {"fires": {
+        "A": {"status": "ok", "run": {"seconds": 2.5},
+              "data": {"sim_minutes": 360}},
+        "B": {"status": "ok", "run": {"seconds": 10.0},
+              "data": {"sim_minutes": 7920}},
+        "C": {"status": "assembled", "run": {"seconds": None},
+              "data": {"sim_minutes": 180}},
+        "D": {"status": "failed", "error": "x"},
+    }}
+    summary = cli._timing_summary(man)
+    assert summary["fires"] == 2
+    assert summary["total_seconds"] == pytest.approx(12.5)
+    assert summary["mean_seconds"] == pytest.approx(6.2)
+    assert summary["max_seconds"] == pytest.approx(10.0)
+    table = cli._write_simulation_times(tmp_path, man)
+    assert list(table["fire_id"]) == ["B", "A"]          # slowest first
+    assert list(table["seconds"]) == [10.0, 2.5]
+    assert list(table["sim_minutes"]) == [7920, 360]
+    back = pd.read_csv(tmp_path / "simulation_times.csv")
+    assert list(back.columns) == ["fire_id", "status", "seconds", "sim_minutes"]
+    assert cli._timing_summary({"fires": {}})["fires"] == 0
 
 
 def test_sample_thresholds_csv(tmp_path):

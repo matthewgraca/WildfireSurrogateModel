@@ -9,10 +9,14 @@ and an MTT inputs + command file whose ``MTT_SIM_TIME`` is 180 minutes per
 when ``--mtt-exe`` is given; otherwise the run directory is assembled so it can
 be run on the Windows host.
 
-Writes ``<out>/manifest.json`` (inventory + parameters + per-fire provenance),
-``<out>/sample_thresholds.csv`` (one row per fire/sample with the arrival
-threshold and the sample's offsets into ``arrival_datagrid.npz``), and per-fire
-directories under ``<out>/fires/<fire_id>/``.
+Writes ``<out>/manifest.json`` (inventory + parameters + per-fire provenance,
+including the ``runmtt`` wall time of each simulation), ``sample_thresholds.csv``
+(one row per fire/sample with the arrival threshold and the sample's offsets into
+``arrival_datagrid.npz``), ``simulation_times.csv`` (per-fire simulation seconds,
+slowest first), and per-fire directories under ``<out>/fires/<fire_id>/``.
+
+Timing is the ``runmtt`` subprocess only: landscape ingest, aggregation,
+ignition and wind preparation are excluded.
 
     python scripts/build_mtt_baseline.py --limit 1 --dry-run
     python scripts/build_mtt_baseline.py --fire-id V5NRT_2026_2026_12818 \\
@@ -22,6 +26,7 @@ directories under ``<out>/fires/<fire_id>/``.
 import argparse
 import json
 import os
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -144,6 +149,57 @@ def _load_manifest(out_root: Path) -> dict | None:
         return None
 
 
+def _timing_summary(man: dict) -> dict:
+    """Aggregate ``run.seconds`` over every simulated fire in the manifest."""
+    secs = [entry["run"]["seconds"] for entry in man["fires"].values()
+            if (entry.get("run") or {}).get("seconds") is not None]
+    if not secs:
+        return {"fires": 0, "total_seconds": 0.0}
+    return {
+        "fires": len(secs),
+        "total_seconds": round(sum(secs), 1),
+        "total_minutes": round(sum(secs) / 60.0, 1),
+        "mean_seconds": round(statistics.fmean(secs), 1),
+        "median_seconds": round(statistics.median(secs), 1),
+        "min_seconds": round(min(secs), 1),
+        "max_seconds": round(max(secs), 1),
+    }
+
+
+def _write_simulation_times(out_root: Path, man: dict) -> "pd.DataFrame":
+    rows = [{"fire_id": fire_id,
+             "status": entry["status"],
+             "seconds": entry["run"]["seconds"],
+             "sim_minutes": (entry.get("data") or {}).get("sim_minutes")}
+            for fire_id, entry in man["fires"].items()
+            if (entry.get("run") or {}).get("seconds") is not None]
+    columns = ["fire_id", "status", "seconds", "sim_minutes"]
+    table = pd.DataFrame(rows, columns=columns)
+    if len(table):
+        table = table.sort_values(["seconds", "fire_id"], ascending=[False, True])
+    table.to_csv(out_root / "simulation_times.csv", index=False)
+    return table
+
+
+def _print_timing(man: dict, table: "pd.DataFrame") -> None:
+    summary = man["timing"]
+    if not summary["fires"]:
+        print("\nsimulation time: none recorded (assembled only; pass --mtt-exe)")
+        return
+    print(f"\nsimulation time (runmtt only): {summary['fires']} fires, "
+          f"total {summary['total_seconds']:.1f}s "
+          f"({summary['total_minutes']:.1f} min)")
+    print(f"  mean {summary['mean_seconds']:.1f}s  "
+          f"median {summary['median_seconds']:.1f}s  "
+          f"min {summary['min_seconds']:.1f}s  "
+          f"max {summary['max_seconds']:.1f}s")
+    print("  per fire (slowest first):")
+    width = max(len(str(f)) for f in table["fire_id"])
+    for row in table.itertuples(index=False):
+        print(f"    {row.fire_id:<{width}}  {row.seconds:9.1f}s  "
+              f"sim={row.sim_minutes} min  {row.status}")
+
+
 def _write_thresholds(out_root: Path, man: dict, real_data: Path) -> None:
     samples = pd.read_csv(real_data / "samples.csv")
     frames = []
@@ -237,7 +293,6 @@ def main(argv=None) -> int:
     failed = 0
     started = time.time()
     for i, fire_id in enumerate(ids, 1):
-        t0 = time.time()
         try:
             entry = mb.build_fire(
                 real_data=real_data, out_root=out_root, fire_id=fire_id,
@@ -260,21 +315,29 @@ def main(argv=None) -> int:
         shape = (f"{data.get('union_cols')}x{data.get('union_rows')}"
                  if data else "-")
         sim = data.get("sim_minutes", "-")
-        print(f"[{i}/{len(ids)}] {fire_id} {shape} sim={sim} min "
-              f"status={entry['status']} ({time.time() - t0:.1f}s)"
+        seconds = (entry.get("run") or {}).get("seconds")
+        timed = f" mtt={seconds:.1f}s" if seconds is not None else ""
+        print(f"[{i}/{len(ids)}] {fire_id} {shape} sim={sim} min"
+              f" status={entry['status']}{timed}"
               + (f"  error={entry['error']}" if entry.get("error") else ""))
+        man["timing"] = {"scope": "runmtt subprocess only", **_timing_summary(man)}
         _write_manifest(out_root, man)
 
+    man["timing"] = {"scope": "runmtt subprocess only", **_timing_summary(man)}
     _write_manifest(out_root, man)
     _write_thresholds(out_root, man, real_data)
+    table = _write_simulation_times(out_root, man)
 
     counts: dict[str, int] = {}
     for entry in man["fires"].values():
         counts[entry["status"]] = counts.get(entry["status"], 0) + 1
     summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
-    print(f"\n{len(ids)} fires in {time.time() - started:.0f}s: {summary}")
-    print(f"manifest:   {out_root / 'manifest.json'}")
+    print(f"\n{len(ids)} fires in {time.time() - started:.0f}s total: {summary}")
+    _print_timing(man, table)
+    print(f"\nmanifest:   {out_root / 'manifest.json'}")
     print(f"thresholds: {out_root / 'sample_thresholds.csv'}")
+    if man["timing"]["fires"]:
+        print(f"mtt times:  {out_root / 'simulation_times.csv'}")
     if failed:
         print(f"error: {failed} fire(s) failed", file=sys.stderr)
         return 1
