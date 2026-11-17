@@ -119,6 +119,10 @@ def _params(res_m: float) -> dict:
                 "categorical": "mode (most abundant 30 m category per cell)",
                 "continuous": "average",
                 "aspect": "circular mean of averaged sin/cos",
+                "ocean_cells": "cells with no LFPS source at all are filled as "
+                               "FBFM40 98 (NB8 water), elev 0, slope 0, "
+                               "aspect -1, canopy 0; mask in "
+                               "landscape_filled.tif",
             },
         },
         "wind": {

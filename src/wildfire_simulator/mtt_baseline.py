@@ -145,6 +145,10 @@ MINUTES_PER_STEP = 180      # 12 h wall x 6 burn h / 24 h
 BURN_HOURS_PER_DAY = 6
 WALL_HOURS_PER_STEP = 12
 NONBURNABLE = frozenset({91, 92, 93, 98, 99})   # FBFM40 NB1-NB3, NB8, NB9
+WATER_FUEL_MODEL = 98                          # NB8, the ocean/void fill class
+# Bump when the 30 m -> 375 m aggregation or the nodata fill changes meaning:
+# cached landscapes are then rebuilt instead of silently reused.
+LANDSCAPE_POLICY = 2
 FUEL_MOISTURE_ROW = "0 6 7 8 60 90 16"
 BAND_NAMES = ("elev", "slp_d", "asp", "fbfm40", "cc", "ch", "cbh", "cbd")
 FOLIAR_MOISTURE = 110.0
@@ -502,13 +506,37 @@ def _reproject_band(src: np.ndarray, src_transform: Affine, src_crs: CRS,
     return dst
 
 
-def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path) -> None:
+def _source_covers(src_bounds, src_res, lg: LandscapeGrid) -> bool:
+    """True when the LFPS raster spans the landscape grid (within its snapping).
+
+    Distinguishes "the product has no data here" (ocean: fillable) from "the
+    download did not cover the AOI" (a real failure worth retrying with a
+    larger bbox).
+    """
+    tol = 1.5 * max(src_res)
+    return (src_bounds.left <= lg.xmin + tol and src_bounds.bottom <= lg.ymin + tol
+            and src_bounds.right >= lg.xmax - tol
+            and src_bounds.top >= lg.ymax - tol)
+
+
+def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path,
+                        mask_path: Path | None = None) -> dict[str, Any]:
     """Aggregate the LFPS 30 m stack onto the 375 m landscape grid.
 
     Categorical bands (fuel model) take the most abundant source category,
     continuous bands the area mean, aspect the circular mean. LFPS already
     emits LCP units (elev m, slope deg, cc %, ch/cbh m*10, cbd kg/m3*100), so
     no scaling is applied.
+
+    LANDFIRE is a land product: over the ocean (and outside CONUS) every band
+    is nodata. Cells whose sources are *all* nodata are filled as non-burnable
+    water (fuel model 98, elevation 0, slope 0, aspect -1, canopy 0) instead of
+    failing the fire, so a coastal fire's window stays complete and MTT treats
+    the sea as a barrier. Fully-covered cells are untouched. A cell that is
+    only partly ocean already gets the average/mode of its land pixels.
+
+    Returns ``{"filled_cells", "filled_fraction", "partial_nodata_cells"}`` and
+    writes ``mask_path`` (uint8, 1 = filled) when given.
     """
     with rasterio.open(src30) as src:
         descs = tuple(src.descriptions)
@@ -517,6 +545,10 @@ def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path) -> None:
                 f"unexpected LFPS band order {descs}; expected {BAND_NAMES}")
         if src.crs is None or src.crs.to_epsg() != EPSG_LANDSCAPE:
             raise MttBuildError(f"LFPS CRS {src.crs} is not EPSG:{EPSG_LANDSCAPE}")
+        if not _source_covers(src.bounds, src.res, lg):
+            raise LandscapeCoverageError(
+                f"LFPS raster {tuple(round(v, 1) for v in src.bounds)} does not "
+                f"cover the landscape grid")
         nodata = src.nodata if src.nodata is not None else NODATA
         out = np.full((8, lg.rows, lg.cols), NODATA, np.int32)
         for i in (1, 2, 4, 5, 6, 7, 8):
@@ -526,27 +558,36 @@ def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path) -> None:
                 _reproject_band(band, src.transform, src.crs, lg, resampling,
                                 nodata))
         asp = src.read(3).astype(np.float32)
-        valid = (asp >= 0) & (asp != nodata)
-        sin_b = np.where(valid, np.sin(np.radians(np.where(valid, asp, 0.0))),
-                         np.nan).astype(np.float32)
-        cos_b = np.where(valid, np.cos(np.radians(np.where(valid, asp, 0.0))),
-                         np.nan).astype(np.float32)
+        # LANDFIRE encodes flat ground as -1, and nodata as -9999. Those must
+        # stay distinct: a cell whose land is entirely flat is aspect -1, not
+        # nodata, or the LCP would mark real ground unbunrable.
+        has_land = asp != nodata
+        directional = has_land & (asp >= 0)
+        radians = np.radians(np.where(directional, asp, 0.0))
+        sin_b = np.where(directional, np.sin(radians), np.nan).astype(np.float32)
+        cos_b = np.where(directional, np.cos(radians), np.nan).astype(np.float32)
         sin375 = _reproject_band(sin_b, src.transform, src.crs, lg,
                                  Resampling.average, np.nan)
         cos375 = _reproject_band(cos_b, src.transform, src.crs, lg,
                                  Resampling.average, np.nan)
+        land375 = _reproject_band(has_land.astype(np.float32), src.transform,
+                                  src.crs, lg, Resampling.average, np.nan)
         mag = np.hypot(sin375, cos375)
         deg = np.degrees(np.arctan2(sin375, cos375)) % 360.0
-        finite = np.isfinite(mag)
-        rounded = _half_up(np.where(finite, deg, 0.0)).astype(np.int32) % 360
-        # -1 = flat (no aspect); -9999 = no LFPS source for this cell.
-        out[2] = np.where(finite, np.where(mag > 1e-6, rounded, -1),
-                          NODATA).astype(np.int32)
+        has_source = np.isfinite(land375) & (land375 > 0)
+        keep = has_source & np.isfinite(mag) & (mag > 1e-6)
+        rounded = _half_up(np.where(keep, deg, 0.0)).astype(np.int32) % 360
+        # -1 = land with no direction (flat, or cancelling aspects);
+        # -9999 = no LFPS source in this cell at all (ocean fill below).
+        out[2] = np.where(keep, rounded, np.where(has_source, -1,
+                                                  NODATA)).astype(np.int32)
 
     blank = (out == NODATA).all(axis=0)
     if blank.any():
-        raise LandscapeCoverageError(
-            f"{int(blank.sum())} landscape cells have no LFPS source")
+        water = {0: 0, 1: 0, 2: -1, 3: WATER_FUEL_MODEL, 4: 0, 5: 0, 6: 0, 7: 0}
+        for band, value in water.items():
+            out[band][blank] = value
+    partial = int(((out == NODATA).any(axis=0) & ~blank).sum())
 
     profile = {
         "driver": "GTiff", "height": lg.rows, "width": lg.cols, "count": 8,
@@ -557,6 +598,18 @@ def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path) -> None:
         sink.write(out)
         for i, name in enumerate(BAND_NAMES, 1):
             sink.set_band_description(i, name)
+    if mask_path is not None:
+        mask_profile = {
+            "driver": "GTiff", "height": lg.rows, "width": lg.cols, "count": 1,
+            "dtype": "uint8", "crs": lg.crs, "transform": lg.transform,
+            "compress": "deflate",
+        }
+        with rasterio.open(mask_path, "w", **mask_profile) as sink:
+            sink.write(blank.astype("uint8"), 1)
+            sink.set_band_description(1, "filled_ocean")
+    return {"filled_cells": int(blank.sum()),
+            "filled_fraction": float(blank.mean()),
+            "partial_nodata_cells": partial}
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +980,7 @@ def _fingerprint(*, fire_id: str, split: str, res_m: float, version: str,
                  seed: int) -> dict[str, Any]:
     return {
         "resolution": float(res_m),
+        "landscape_policy": LANDSCAPE_POLICY,
         "landfire_version": version,
         "fuel_model": "fbfm40",
         "split": split,
@@ -996,6 +1050,7 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
     paths = {
         "landscape30": fire_dir / "landscape30.tif",
         "landscape": fire_dir / "landscape_375m.tif",
+        "filled_mask": fire_dir / "landscape_filled.tif",
         "ignition": fire_dir / "ignition.shp",
         "speed_asc": fire_dir / "wind_speed.asc",
         "dir_asc": fire_dir / "wind_dir.asc",
@@ -1012,14 +1067,16 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
     fetched = fetch_landscape(fire_dir, bbox_4326(lg, pad), email or "",
                               version, farsite_repo, tools_python)
     try:
-        aggregate_landscape(fetched, lg, paths["landscape"])
+        fill = aggregate_landscape(fetched, lg, paths["landscape"],
+                                   mask_path=paths["filled_mask"])
     except LandscapeCoverageError:
         # One retry with a larger LFPS AOI before declaring the fire failed.
         for stale in (paths["landscape30"], Path(str(fetched) + ".aux.xml")):
             Path(stale).unlink(missing_ok=True)
         fetched = fetch_landscape(fire_dir, bbox_4326(lg, 0.03), email or "",
                                   version, farsite_repo, tools_python)
-        aggregate_landscape(fetched, lg, paths["landscape"])
+        fill = aggregate_landscape(fetched, lg, paths["landscape"],
+                                   mask_path=paths["filled_mask"])
 
     geom = to_landscape_crs(
         ignition_geometry(X[0], window_transform(samples.iloc[0])), lg)
@@ -1053,7 +1110,11 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
                       "res_m": lg.res_m, "rows": lg.rows, "cols": lg.cols,
                       "xmin": lg.xmin, "ymin": lg.ymin, "xmax": lg.xmax,
                       "ymax": lg.ymax,
-                      "transform": list(lg.transform)[:6]},
+                      "transform": list(lg.transform)[:6],
+                      "filled_cells": fill["filled_cells"],
+                      "filled_fraction": fill["filled_fraction"],
+                      "filled_mask": str(paths["filled_mask"]),
+                      "partial_nodata_cells": fill["partial_nodata_cells"]},
         "ignition": {"path": str(paths["ignition"]),
                      "cells_375m": int(cells.sum()),
                      "burnable_cells_375m": n_burnable,

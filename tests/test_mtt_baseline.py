@@ -231,7 +231,8 @@ def test_aggregate_landscape_mode_average_and_aspect(tmp_path):
 
     lg = _lg_at_origin(cols=2, rows=2)
     out = tmp_path / "out.tif"
-    mb.aggregate_landscape(src, lg, out)
+    stats = mb.aggregate_landscape(src, lg, out)
+    assert stats["filled_cells"] == 0
 
     with rasterio.open(out) as dst:
         data = dst.read()
@@ -244,6 +245,66 @@ def test_aggregate_landscape_mode_average_and_aspect(tmp_path):
     assert set(np.unique(data[4]).tolist()) == {40}
     assert data[2][0, 0] == 350 and data[2][0, 1] == 10
     assert data[0][0, 0] == int(np.floor(elev[:, :15].mean() + 0.5))
+
+
+def test_aggregate_landscape_fills_ocean_cells_as_water(tmp_path):
+    size, res = 30, 25.0          # 750 m source == 2x2 destination cells
+    nod = -9999
+    elev = np.full((size, size), 500, np.int32)
+    slope = np.full((size, size), 10, np.int32)
+    aspect = np.full((size, size), 180, np.int32)
+    fuel = np.full((size, size), 101, np.int32)
+    cc = np.full((size, size), 40, np.int32)
+    ch = np.full((size, size), 120, np.int32)
+    cbh = np.full((size, size), 20, np.int32)
+    cbd = np.full((size, size), 100, np.int32)
+    for band in (elev, slope, aspect, fuel, cc, ch, cbh, cbd):
+        band[:, :15] = nod            # west half: no LFPS source at all (ocean)
+    cc[:, 15:] = nod                  # east half: only canopy cover is missing
+    src = _write_stack(tmp_path / "src.tif",
+                       [elev, slope, aspect, fuel, cc, ch, cbh, cbd],
+                       size=size, res=res)
+    lg = _lg_at_origin(cols=2, rows=2)
+    out, mask = tmp_path / "out.tif", tmp_path / "filled.tif"
+    stats = mb.aggregate_landscape(src, lg, out, mask_path=mask)
+
+    assert stats["filled_cells"] == 2          # the two west-column cells
+    assert stats["filled_fraction"] == pytest.approx(0.5)
+    assert stats["partial_nodata_cells"] == 2  # canopy cover missing in the east
+    with rasterio.open(out) as dst:
+        data = dst.read()
+    assert data[0][:, 0].tolist() == [0, 0]        # elevation
+    assert data[1][:, 0].tolist() == [0, 0]        # slope
+    assert data[2][:, 0].tolist() == [-1, -1]      # aspect: flat
+    assert data[3][:, 0].tolist() == [98, 98]      # water
+    assert data[4][:, 0].tolist() == [0, 0]        # canopy cover
+    assert data[5][:, 0].tolist() == [0, 0]        # canopy height
+    assert data[3][:, 1].tolist() == [101, 101]    # land untouched
+    assert data[4][:, 1].tolist() == [-9999, -9999]  # partial gap left as-is
+    with rasterio.open(mask) as dst:
+        assert dst.read(1).tolist() == [[1, 0], [1, 0]]
+
+
+def test_aggregate_landscape_flat_land_is_minus_one_not_nodata(tmp_path):
+    size, res = 30, 25.0
+    aspect = np.full((size, size), 200, np.int32)
+    aspect[:, 15:] = -1          # east half: valid land, entirely flat
+    src = _write_stack(
+        tmp_path / "src.tif",
+        [np.full((size, size), 500), np.full((size, size), 0), aspect,
+         np.full((size, size), 121), np.full((size, size), 0),
+         np.full((size, size), 0), np.full((size, size), 0),
+         np.full((size, size), 0)],
+        size=size, res=res)
+    out = tmp_path / "out.tif"
+    stats = mb.aggregate_landscape(src, _lg_at_origin(cols=2, rows=2), out)
+    with rasterio.open(out) as dst:
+        data = dst.read()
+    assert data[2][:, 0].tolist() == [200, 200]   # directional land
+    assert data[2][:, 1].tolist() == [-1, -1]     # flat land, not nodata
+    assert data[3][:, 1].tolist() == [121, 121]   # fuel survives
+    assert stats["filled_cells"] == 0
+    assert stats["partial_nodata_cells"] == 0
 
 
 def test_aggregate_landscape_circular_mean_across_the_seam(tmp_path):
