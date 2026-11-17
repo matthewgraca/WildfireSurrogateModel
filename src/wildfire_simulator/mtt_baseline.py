@@ -802,6 +802,12 @@ def run_mtt(exe: Path, cmd: Path, cwd: Path, bin_dir: Path,
 
     The clock covers the ``runmtt`` subprocess only - no landscape ingest,
     aggregation, ignition or wind preparation.
+
+    The return code is not the verdict: this app exits non-zero when it cannot
+    write the optional FlamMap fire-behavior grids it tries by default (flame
+    length, crown state, midflame wind, ...), which the MTT inputs file does not
+    request, while still writing the MTT arrival grid. Callers decide success
+    from the arrival grid; ``_run_verdict`` centralises that rule.
     """
     started = time.perf_counter()
     proc = subprocess.run([str(Path(exe)), str(Path(cmd))], cwd=str(cwd),
@@ -810,6 +816,46 @@ def run_mtt(exe: Path, cmd: Path, cwd: Path, bin_dir: Path,
     log = (proc.stdout or "") + (proc.stderr or "")
     Path(log_path).write_text(log, newline="")
     return proc.returncode, seconds
+
+
+_MISSING_OUTPUT_PREFIX = "Output data does not exist for "
+
+
+def missing_outputs(log_path: Path) -> list[str]:
+    """Raster names ``runmtt`` reported as not computed (optional themes)."""
+    try:
+        lines = Path(log_path).read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    names = [line[len(_MISSING_OUTPUT_PREFIX):].strip().replace("\\", "/")
+             .rsplit("/", 1)[-1]
+             for line in lines if line.startswith(_MISSING_OUTPUT_PREFIX)]
+    return list(dict.fromkeys(names))
+
+
+def run_verdict(rc: int, arrival_exists: bool,
+                burned_any: bool) -> tuple[str, str | None, str | None]:
+    """``(status, error, note)`` for one ``runmtt`` invocation.
+
+    The arrival grid with at least one burned cell is the success criterion.
+    A non-zero exit on its own is only a failure when the grid is missing (or
+    empty); when the grid exists it is recorded as a note instead, because the
+    exit status reflects the optional fire-behavior outputs.
+    """
+    if not arrival_exists:
+        if rc == 0:
+            return "failed", "runmtt exited 0 but produced no arrival grid", None
+        return ("failed",
+                f"runmtt exited {rc} and produced no arrival grid; see the run log",
+                None)
+    if not burned_any:
+        return "failed", "arrival grid has no burned cell", None
+    if rc != 0:
+        return ("ok", None,
+                f"runmtt exited {rc} but wrote the arrival grid; the non-zero "
+                "status is the optional FlamMap fire-behavior outputs it could "
+                "not write")
+    return "ok", None, None
 
 
 # ---------------------------------------------------------------------------
@@ -957,6 +1003,7 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         "cmd": fire_dir / "mtt_cmd.txt",
         "out_base": fire_dir / "mtt",
         "arrival": fire_dir / "mtt_MTT_ArrivalTime.tif",
+        "ignition_grid": fire_dir / "mtt_MTT_Ignition.tif",
         "datagrid": fire_dir / "arrival_datagrid.npz",
         "runlog": fire_dir / "mtt_run.log",
     }
@@ -1015,7 +1062,7 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         "run": {"inputs": str(paths["inputs"]), "cmd": str(paths["cmd"]),
                 "out_base": str(paths["out_base"]),
                 "arrival_tif": str(paths["arrival"]), "rc": None,
-                "seconds": None},
+                "seconds": None, "missing_outputs": None, "note": None},
         "arrival_datagrid": None,
         "edge_burn_cells": None,
     }
@@ -1047,30 +1094,32 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
               paths["ignition"], paths["out_base"])
 
     if mtt_exe is not None:
+        # A stale grid from an earlier attempt must not be mistaken for this
+        # attempt's output if the run dies before writing.
+        for stale in (paths["arrival"], paths["ignition_grid"]):
+            Path(stale).unlink(missing_ok=True)
         rc, seconds = run_mtt(mtt_exe, paths["cmd"], fire_dir, mtt_bin_dir,
                               paths["runlog"])
         entry["run"]["rc"] = rc
         entry["run"]["seconds"] = round(seconds, 3)
-        if rc != 0:
-            entry["status"] = "failed"
-            entry["error"] = f"runmtt exited {rc}; see {paths['runlog'].name}"
-        elif not paths["arrival"].exists():
-            entry["status"] = "failed"
-            entry["error"] = f"runmtt produced no {paths['arrival'].name}"
-        else:
+        entry["run"]["missing_outputs"] = missing_outputs(paths["runlog"])
+        burned_any = False
+        if paths["arrival"].exists():
             with rasterio.open(paths["arrival"]) as src:
-                burned = src.read(1) >= 0
-            if not burned.any():
-                entry["status"] = "failed"
-                entry["error"] = "arrival grid has no burned cell"
-            else:
-                info = arrival_to_datagrid(paths["arrival"], grid, lg,
-                                           paths["datagrid"])
-                entry["arrival_datagrid"] = {
-                    "path": info["path"], "unburned": UNBURNED,
-                    "outside": None}
-                entry["edge_burn_cells"] = info["edge_burn_cells"]
-                entry["status"] = "ok"
+                burned_any = bool((src.read(1) >= 0).any())
+        status, error, note = run_verdict(rc, paths["arrival"].exists(),
+                                          burned_any)
+        entry["status"] = status
+        entry["error"] = error
+        if note is not None:
+            entry["run"]["note"] = note
+        if status == "ok":
+            info = arrival_to_datagrid(paths["arrival"], grid, lg,
+                                       paths["datagrid"])
+            entry["arrival_datagrid"] = {
+                "path": info["path"], "unburned": UNBURNED,
+                "outside": None}
+            entry["edge_burn_cells"] = info["edge_burn_cells"]
 
     _write_build(fire_dir, fingerprint, entry)
     return entry

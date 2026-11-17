@@ -455,6 +455,29 @@ def test_run_mtt_records_wall_seconds(tmp_path):
     assert "running" in (tmp_path / "run.log").read_text()
 
 
+def test_run_verdict_prefers_the_arrival_grid():
+    assert mb.run_verdict(0, True, True) == ("ok", None, None)
+    status, error, note = mb.run_verdict(1, True, True)
+    assert status == "ok" and error is None and "optional" in note
+    status, error, _ = mb.run_verdict(1, False, False)
+    assert status == "failed" and "no arrival grid" in error
+    status, error, _ = mb.run_verdict(0, False, False)
+    assert status == "failed" and "produced no arrival grid" in error
+    assert mb.run_verdict(0, True, False) == (
+        "failed", "arrival grid has no burned cell", None)
+
+
+def test_missing_outputs_reads_a_windows_run_log(tmp_path):
+    log = tmp_path / "mtt_run.log"
+    log.write_text(
+        "Loading lcp file for MTT #1: x\n"
+        "Output data does not exist for C:\\run\\mtt_FLAMELENGTH.tif\n"
+        "Output data does not exist for C:\\run\\mtt_MIDFLAME.tif\n"
+        "Output data does not exist for C:\\run\\mtt_MIDFLAME.tif\n")
+    assert mb.missing_outputs(log) == ["mtt_FLAMELENGTH.tif", "mtt_MIDFLAME.tif"]
+    assert mb.missing_outputs(tmp_path / "absent.log") == []
+
+
 def test_timing_summary_and_csv(tmp_path):
     cli = _cli()
     man = {"fires": {
