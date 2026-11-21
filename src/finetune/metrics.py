@@ -69,6 +69,13 @@ class FireRollout:
     wind_v: np.ndarray | None = None
     cell_deg: float = 0.003
     cell_m: float = 330.0
+    # Wording for the figures: the learned baseline says "Model"/"forecast";
+    # the MTT baseline says "MTT"/"simulation".
+    pred_label: str = "Model"
+    start_label: str = "forecast"
+    # Cells whose fuel model cannot burn (FBFM40 non-burnable classes plus
+    # no-data). Drawn black over the terrain by the figures; None = no layer.
+    nonburnable: np.ndarray | None = None
     meta: dict = field(default_factory=dict)
 
     @property

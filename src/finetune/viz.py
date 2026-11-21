@@ -24,7 +24,7 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import LightSource, Normalize
+from matplotlib.colors import LightSource, ListedColormap, Normalize
 from matplotlib.patches import Patch
 
 CMAP_ARRIVAL = "YlOrRd"
@@ -52,14 +52,34 @@ def _draw_terrain(ax, rollout, alpha=1.0):
     rgb = ls.shade(elev, cmap=plt.get_cmap("terrain"), blend_mode="soft",
                    vert_exag=1.0, dx=rollout.cell_m, dy=rollout.cell_m)
     ax.imshow(rgb, origin="lower", interpolation="bilinear", alpha=alpha,
-              extent=[0, elev.shape[1], 0, elev.shape[0]])
+              zorder=0, extent=[0, elev.shape[1], 0, elev.shape[0]])
+
+
+def _draw_nonburnable(ax, rollout):
+    """Non-burnable fuel cells solid black over the terrain; burnable transparent.
+
+    The layer sits above the relief and below the fire overlays, so the fire
+    footprint stays readable while the burnable/non-burnable structure of the
+    landscape is visible everywhere else.
+    """
+    mask = getattr(rollout, "nonburnable", None)
+    if mask is None:
+        return None
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != rollout.elev.shape or not mask.any():
+        return None
+    layer = np.where(mask, 0.0, np.nan)
+    return ax.imshow(
+        layer, cmap=ListedColormap(["black"]), vmin=0.0, vmax=1.0,
+        origin="lower", interpolation="nearest", zorder=1,
+        extent=[0, mask.shape[1], 0, mask.shape[0]])
 
 
 def _draw_arrival(ax, arr, vmax, alpha=0.8):
     """Arrival hours over the terrain layer (NaN cells stay transparent)."""
     masked = np.where(np.isfinite(arr), arr, np.nan)
     return ax.imshow(masked, cmap=CMAP_ARRIVAL, origin="lower", alpha=alpha,
-                     vmin=0.0, vmax=vmax,
+                     vmin=0.0, vmax=vmax, zorder=2,
                      extent=[0, arr.shape[1], 0, arr.shape[0]])
 
 
@@ -97,8 +117,8 @@ def _quiver_wind(ax, rollout, n_arrows=12):
 
 def _titles(rollout, subtitle=""):
     head = f"{rollout.name} ({rollout.fire_id}) — {rollout.year} {rollout.state}"
-    detail = (f"forecast start sample {rollout.start_step}, {rollout.n_steps} "
-              f"steps / {rollout.duration_hours:.0f} h")
+    detail = (f"{rollout.start_label} start sample {rollout.start_step}, "
+              f"{rollout.n_steps} steps / {rollout.duration_hours:.0f} h")
     if subtitle:
         detail = f"{detail}   |   {subtitle}"
     return head, detail
@@ -119,15 +139,17 @@ def _final_arrival_figure(rollout, subtitle=""):
     fig, axes = plt.subplots(1, 2, figsize=(12.5, 6))
     for ax, arr, title in (
         (axes[0], rollout.truth_arrival_hours, "Real (FEDS) arrival time"),
-        (axes[1], rollout.pred_arrival_hours, "Model arrival time"),
+        (axes[1], rollout.pred_arrival_hours,
+         f"{rollout.pred_label} arrival time"),
     ):
         _draw_terrain(ax, rollout)
+        _draw_nonburnable(ax, rollout)
         im = _draw_arrival(ax, arr, vmax)
         ax.set_title(title)
         ax.set_xlabel("east (cells)")
         ax.set_ylabel("north (cells)")
     cbar = fig.colorbar(im, ax=axes, fraction=0.035, pad=0.02)
-    cbar.set_label("fire arrival (hours since forecast start)")
+    cbar.set_label(f"fire arrival (hours since {rollout.start_label} start)")
     head, detail = _titles(rollout, subtitle)
     fig.suptitle(f"{head}\n{detail}", fontsize=11)
     return fig
@@ -145,16 +167,18 @@ def render_wind_coherence(rollout, out_png, subtitle=""):
     wind_stats = None
     for ax, arr, title in (
         (axes[0], rollout.truth_arrival_hours, "Real (FEDS) arrival time"),
-        (axes[1], rollout.pred_arrival_hours, "Model arrival time"),
+        (axes[1], rollout.pred_arrival_hours,
+         f"{rollout.pred_label} arrival time"),
     ):
         _draw_terrain(ax, rollout)
+        _draw_nonburnable(ax, rollout)
         im = _draw_arrival(ax, arr, vmax)
         wind_stats = _quiver_wind(ax, rollout)
         ax.set_title(title)
         ax.set_xlabel("east (cells)")
         ax.set_ylabel("north (cells)")
     cbar = fig.colorbar(im, ax=axes, fraction=0.035, pad=0.02)
-    label = "fire arrival (hours since forecast start)"
+    label = f"fire arrival (hours since {rollout.start_label} start)"
     if wind_stats is not None:
         speed, direction = wind_stats
         label += f"\nquiver: mean wind {speed:.1f} m/s from {direction:.0f}°"
@@ -194,9 +218,9 @@ def classify_final(rollout):
                           rollout.scored[-1], rollout.perim0)
 
 
-def _direct_figure(classes, title, on_terrain=None):
+def _direct_figure(classes, title, on_terrain=None, start_label="forecast"):
     """Class-coloured footprint figure; ``on_terrain`` is a rollout or ``None``."""
-    from matplotlib.colors import ListedColormap, BoundaryNorm
+    from matplotlib.colors import BoundaryNorm
 
     cmap = ListedColormap(["#ffffff00", COLOR_START, COLOR_TP, COLOR_FP, COLOR_FN])
     norm = BoundaryNorm(np.arange(-0.5, 5.5, 1.0), cmap.N)
@@ -204,8 +228,9 @@ def _direct_figure(classes, title, on_terrain=None):
     fig, ax = plt.subplots(figsize=(8.5, 7.5))
     if on_terrain is not None:
         _draw_terrain(ax, on_terrain)
+        _draw_nonburnable(ax, on_terrain)
     ax.imshow(classes, cmap=cmap, norm=norm, origin="lower", alpha=1.0,
-              interpolation="nearest",
+              interpolation="nearest", zorder=3,
               extent=[0, classes.shape[1], 0, classes.shape[0]])
     tp = int((classes == 2).sum())
     fp = int((classes == 3).sum())
@@ -217,7 +242,7 @@ def _direct_figure(classes, title, on_terrain=None):
             Patch(facecolor=COLOR_FP, edgecolor="0.2", label=f"false positive ({fp})"),
             Patch(facecolor=COLOR_FN, edgecolor="0.2", label=f"false negative ({fn})"),
             Patch(facecolor=COLOR_START, edgecolor="0.2",
-                  label=f"fire at forecast start ({start})"),
+                  label=f"fire at {start_label} start ({start})"),
         ],
         loc="upper right", fontsize=9, framealpha=0.85,
     )
@@ -236,6 +261,7 @@ def render_direct_comparison(rollout, out_png, subtitle=""):
         f"{head}\nFinal {rollout.n_steps} steps / "
         f"{rollout.duration_hours:.0f} h   |   {subtitle}",
         on_terrain=rollout,
+        start_label=rollout.start_label,
     )
     return _save(fig, out_png)
 

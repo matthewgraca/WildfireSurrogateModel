@@ -101,10 +101,14 @@ def main(argv=None):
     metrics = resolve_metrics(args.metrics, df, eval_dir)
     meta = json.load(open(Path(eval_dir) / "metrics.json"))
 
+    # The MTT baseline's metrics.json has no checkpoint; keep the title honest
+    # for both evaluations instead of printing "epoch None".
     title = args.title or (
-        f"metric vs fire length — {len(df)} fires, "
-        f"checkpoint epoch {meta.get('checkpoint_epoch')}, split {meta.get('split_key')}\n"
-        f"median per duration bin, bars = inter-quartile range")
+        f"metric vs fire length — {len(df)} fires"
+        + (f", checkpoint epoch {meta['checkpoint_epoch']}"
+           if meta.get("checkpoint_epoch") is not None else "")
+        + (f", split {meta['split_key']}" if meta.get("split_key") else "")
+        + "\nmedian per duration bin, bars = inter-quartile range")
     summary = duration_bin_summary({m: df[m].to_numpy() for m in metrics},
                                    df["n_steps"].to_numpy(), bins=args.bins)
     out = Path(args.output) if args.output else eval_dir / "duration_metrics.png"
