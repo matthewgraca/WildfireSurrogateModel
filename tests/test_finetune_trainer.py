@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 from wildfire_simulator.callbacks import ModelCheckpoint
 from wildfire_simulator.losses import DiceLoss
 from wildfire_simulator.models import MK_UNet_Regression
+from wildfire_simulator.trainers import center_crop
 from finetune.dataset import (RealChainDataset, RealDataStore,
                                              collate_chains)
 from finetune.trainer import (HOURS_PER_T_UNIT, RealChainTrainer,
@@ -99,15 +100,19 @@ def test_trainer_shows_gt_state_when_sampler_forces_it(real_store):
 
     chain = real_store.build_chain(FIRE_B, 0, chain_len=3)
     # step 0: the observed seed; step 1+: the observed burned state (not the
-    # model's own forecast), cropped back from the 32-multiple padding.
+    # model's own forecast), cropped back from the symmetric 32-multiple padding.
     for k in range(chain.length):
-        seen = model.inputs[k][0, 0, :135, :135]
+        seen = center_crop(model.inputs[k][0, 0], 135, 135)
         assert torch.equal(seen > 0.5, torch.from_numpy(chain.x[k, 0] > 0.5))
 
 
 def test_trainer_rolls_its_own_prediction_when_sampler_says_so(real_store):
     # get_prob = 1.0: always the model's own forecast (fully self-driven)
-    model = RecordingModel(value=1.0, box=(60, 70, 60, 70))
+    # The stub emits in padded coordinates; offset its box so the centered
+    # crop lands on rows/cols 60:70 of the real 135x135 window.
+    offset = (160 - 135) // 2
+    model = RecordingModel(value=1.0, box=(60 + offset, 70 + offset,
+                                           60 + offset, 70 + offset))
     trainer = _trainer(real_store, model, CaptureLoss(), ConstSampler(1.0))
     trainer._run(_loader(real_store, [(FIRE_B, 0, 3)]), 0, "t", train=True)
 
@@ -116,9 +121,9 @@ def test_trainer_rolls_its_own_prediction_when_sampler_says_so(real_store):
     box = torch.zeros_like(seed)
     box[60:70, 60:70] = True
 
-    step0 = model.inputs[0][0, 0, :135, :135] > 0.5
-    step1 = model.inputs[1][0, 0, :135, :135] > 0.5
-    step2 = model.inputs[2][0, 0, :135, :135] > 0.5
+    step0 = center_crop(model.inputs[0][0, 0], 135, 135) > 0.5
+    step1 = center_crop(model.inputs[1][0, 0], 135, 135) > 0.5
+    step2 = center_crop(model.inputs[2][0, 0], 135, 135) > 0.5
     assert torch.equal(step0, seed)                           # step 0 = the seed
     assert torch.equal(step1, seed | box)                     # union with the forecast
     assert torch.equal(step2, seed | box)                     # monotone, never unburned
@@ -132,7 +137,7 @@ def test_trainer_time_channel_is_hours_over_24(real_store):
     chain = real_store.build_chain(FIRE_B, 0, chain_len=3)
     for k in range(chain.length):
         # last input channel, sampled at a burned cell to avoid pad zeros
-        got = model.inputs[k][0, -1, :135, :135][chain.y[k]]
+        got = center_crop(model.inputs[k][0, -1], 135, 135)[chain.y[k]]
         assert torch.allclose(got, torch.full_like(
             got, float(chain.t_hours[k]) / HOURS_PER_T_UNIT))
 

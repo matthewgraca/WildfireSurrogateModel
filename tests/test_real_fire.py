@@ -17,7 +17,7 @@ class _Recorder(torch.nn.Module):
         self.seen_t = None
 
     def forward(self, x):
-        # x: (1, 14, 512, 512) after the 6-px constant pad. Channel 13 is the
+        # x: (1, 14, 512, 512) after the symmetric 6-px pad. Channel 13 is the
         # time channel; sample at the crop center (256,256) to avoid the pad.
         self.seen_wind = x[0, 10:12, 256:258, 256:258].detach().clone()
         self.seen_t = x[0, 13, 256, 256].detach().clone()
@@ -108,6 +108,27 @@ def test_fire_burn_step_wind_injects_time_varying_wind():
     assert out1.shape == (1, 13, 500, 500)
     assert (out1[0, 0] == 1.0).all()
     assert (out1[0, 1] == (dt + dt)).all()
+
+
+def test_fire_burn_step_wind_centers_the_prediction():
+    """A response at the padded center must land at the original center."""
+    class _CenterModel(torch.nn.Module):
+        def forward(self, x):
+            assert x.shape == (1, 14, 512, 512)
+            out = torch.zeros((1, 1, 512, 512), device=x.device)
+            out[0, 0, 256, 256] = 0.8
+            return [out]
+
+    inputs = torch.zeros((1, 13, 500, 500))
+    out = fire_burn_step_wind(
+        0.1, _CenterModel(), inputs, 0.1,
+        torch.zeros((500, 500)), torch.zeros((500, 500)),
+    )
+
+    assert out.shape == (1, 13, 500, 500)
+    assert out[0, 0, 250, 250] == 1.0
+    assert out[0, 0].sum() == 1.0
+    assert out[0, 1, 250, 250] == pytest.approx(0.2)
 
 
 def test_fire_burn_step_wind_preserves_input_unchanged():

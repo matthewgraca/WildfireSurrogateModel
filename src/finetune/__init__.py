@@ -13,6 +13,7 @@ lives here, so ``wildfire_simulator`` stays the MTT/synthetic package:
 
 Dependency direction is one way: ``finetune`` imports the shared, real-data
 primitives that already live in ``wildfire_simulator`` (the MK-UNet and its
-padding rule, ``real_spread.shift_window``, ``real_spread.iou``, the scheduled
-sampler, ``ScalarRNG``). Nothing in ``wildfire_simulator`` imports ``finetune``.
+symmetric pad-to-multiple rule, ``real_spread.shift_window``,
+``real_spread.iou``, the scheduled sampler, ``ScalarRNG``). Nothing in
+``wildfire_simulator`` imports ``finetune``.
 """

@@ -19,7 +19,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.utils.data import Subset
 from tqdm import tqdm
 
@@ -31,6 +30,7 @@ from wildfire_simulator.simulators import ForwardBurnSimulator, fire_burn_step
 from wildfire_simulator.datasets import build_multiscene_dataset
 from wildfire_simulator.transforms import MinMaxPerChannel
 from wildfire_simulator.config import load_config
+from wildfire_simulator.trainers import crop_to_original, pad_to_multiple_center
 
 
 CHANNEL_NAMES = [
@@ -93,16 +93,17 @@ def fire_burn_step_binarize_fat(t, model, inputs, dt=None):
     inputs[0, 1] = (mask > 0).float()
     # Now run normal step (model sees binarized FAT)
     inputs = torch.cat((inputs, torch.full((1, 1, 500, 500), t, device=inputs.device)), dim=1)
-    inputs = F.pad(inputs, (6, 6, 6, 6, 0, 0), mode='constant', value=0)
+    inputs, crop = pad_to_multiple_center(inputs, 32)
     with torch.no_grad():
         pred = model(inputs)
         if isinstance(pred, (list, tuple)):
             pred = pred[0]
-        pred_mask = (pred[0, 0].detach() > 0.5).float()
-        inputs[0, 0, 6:-6, 6:-6] = pred_mask[6:-6, 6:-6]
+        pred_mask = (crop_to_original(pred[0, 0].detach(), crop) > 0.5).float()
+        inputs = crop_to_original(inputs, crop)
+        inputs[0, 0] = pred_mask
         # FAT update: just binarize (no temporal values)
-        inputs[0, 1, 6:-6, 6:-6] = (pred_mask[6:-6, 6:-6] > 0).float()
-    return inputs[:, :13, 6:-6, 6:-6]
+        inputs[0, 1] = pred_mask
+    return inputs[:, :13]
 
 
 def run_inference_ablated(model, sample, transform, device, dt, max_t,

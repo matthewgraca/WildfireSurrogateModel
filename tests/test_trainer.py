@@ -15,16 +15,35 @@ from wildfire_simulator.transforms import MinMaxPerChannel
 from wildfire_simulator.forward_burn_process import ForwardBurnProcess
 from wildfire_simulator.losses import DiceLoss
 from wildfire_simulator.models import MK_UNet_Regression
-from wildfire_simulator.trainers import ForwardBurnTrainer, BurnerBatchProcessor
+from wildfire_simulator.trainers import (
+    BurnerBatchProcessor,
+    ForwardBurnTrainer,
+    center_crop,
+    crop_to_original,
+    pad_to_multiple_center,
+)
 from wildfire_simulator.scheduled_sampler import ScheduledSampler
 from wildfire_simulator.utils import ScalarRNG
+
+def test_pad_to_multiple_center():
+    x = torch.arange(1 * 2 * 5 * 7, dtype=torch.float32).reshape(1, 2, 5, 7)
+
+    padded, crop = pad_to_multiple_center(x, multiple=8)
+
+    assert padded.shape == (1, 2, 8, 8)
+    assert crop == (1, 0, 5, 7)
+    assert torch.equal(crop_to_original(padded, crop), x)
+    assert torch.equal(center_crop(padded, 5, 7), x)
+
+    keep = torch.zeros(8, 8, dtype=torch.bool)
+    keep[1:6, 0:7] = True
+    assert (padded[0, :, ~keep] == 0).all()
+
 
 def test_batch_processor(dataloader):
     dataset = WildfireDataset(dataloader)
 
     burner = ForwardBurnProcess()
-
-    sampler = ScheduledSampler(k=0.1, t0=40)
 
     class ConstSampler():
         def __init__(self, prob):
@@ -33,7 +52,7 @@ def test_batch_processor(dataloader):
             return self.prob
 
     class DummyScalarRNG:
-        def __init__(self, constant_value = 0.5):
+        def __init__(self, constant_value=0.5):
             self.constant_value = constant_value
             self.last_seed_used = None
 
@@ -43,6 +62,35 @@ def test_batch_processor(dataloader):
         def rand(self):
             return torch.tensor(self.constant_value, dtype=torch.float32)
 
+    def expected_gt(true, t, dt):
+        """Unpadded input and target, computed independently of the processor."""
+        not_burnt_t = true[:, 1:2] > t
+        burned_t = true.clone()
+        burned_t[:, 0:1][not_burnt_t] = 0.0
+        burned_t[:, 1:2][not_burnt_t] = 0.0
+        fat = burned_t[:, 1:2]
+        nonzero = fat > 0
+        fat[nonzero] = torch.ceil(fat[nonzero] / dt) * dt
+        expected_input = torch.cat(
+            [burned_t, torch.full_like(true[:, 0:1], float(t))], dim=1
+        )
+
+        not_burnt_dt = true[:, 1:2] > (t + dt)
+        burned_dt = true.clone()
+        burned_dt[:, 0:1][not_burnt_dt] = 0.0
+        burned_dt[:, 1:2][not_burnt_dt] = 0.0
+        return expected_input, burned_dt[:, 0:1]
+
+    def padding_mask(crop, shape):
+        top, left, h, w = crop
+        mask = torch.ones(shape, dtype=torch.bool)
+        mask[..., top:top + h, left:left + w] = False
+        return mask
+
+    pred = torch.stack([dataset[1], dataset[0]])
+    true = torch.stack([dataset[0], dataset[1]])
+
+    # Teacher-forced: the sampler draws 0.5 against p=0.4, so the GT state is used.
     rng = DummyScalarRNG(0.5)
     batch_processor = BurnerBatchProcessor(
         burner=burner,
@@ -53,19 +101,25 @@ def test_batch_processor(dataloader):
     )
     assert batch_processor.dt == 30
 
-    pred = torch.stack([dataset[1], dataset[0]])
-    true = torch.stack([dataset[0], dataset[1]])
-
-    input_tensor, output_tensor = batch_processor(pred, true, epoch=6, batch_idx=7, t=60)
+    t = 60
+    input_tensor, output_tensor, crop = batch_processor(
+        pred, true, epoch=6, batch_idx=7, t=t
+    )
     assert rng.last_seed_used == 60007
+    assert crop == (6, 6, 500, 500)
+    assert input_tensor.shape == (2, 14, 512, 512)
+    assert output_tensor.shape == (2, 1, 512, 512)
 
-    input_tensor_expected = torch.load("tests/baseline/batch_processor/input_forced.pt")
-    output_tensor_expected = torch.load("tests/baseline/batch_processor/output_forced.pt")
+    expected_input, expected_target = expected_gt(true, t, 30)
+    assert torch.equal(crop_to_original(input_tensor, crop), expected_input)
+    assert torch.equal(crop_to_original(output_tensor, crop), expected_target)
 
-    assert (input_tensor == input_tensor_expected).all()
-    # Target is now only mask channel (channel 0)
-    assert (output_tensor == output_tensor_expected[:, 0:1]).all()
+    # Padding is zero on all four sides, not just bottom/right.
+    assert (input_tensor[padding_mask(crop, input_tensor.shape)] == 0).all()
+    assert (output_tensor[padding_mask(crop, output_tensor.shape)] == 0).all()
 
+    # Self-driven: the sampler draws 0.2 against p=0.3, so the prediction is used.
+    # A centered padded prediction must be cropped back to its original window.
     rng = DummyScalarRNG(0.2)
     batch_processor = BurnerBatchProcessor(
         burner=burner,
@@ -74,11 +128,21 @@ def test_batch_processor(dataloader):
         sampler=ConstSampler(0.3),
         rng=rng
     )
-    assert batch_processor.dt == 30
+    pred_padded = torch.zeros(2, 13, 512, 512)
+    pred_padded[..., 6:506, 6:506] = pred
 
-    input_tensor, output_tensor = batch_processor(pred, true, epoch=8, batch_idx=9, t=90)
+    t = 90
+    input_tensor, output_tensor, crop = batch_processor(
+        pred_padded, true, epoch=8, batch_idx=9, t=t
+    )
     assert rng.last_seed_used == 80009
 
+    expected_input, expected_target = expected_gt(true, t, 30)
+    expected_input[:, :13] = pred
+    assert torch.equal(crop_to_original(input_tensor, crop), expected_input)
+    assert torch.equal(crop_to_original(output_tensor, crop), expected_target)
+
+    # Eval mode takes the prediction as-is (again centered before cropping).
     batch_processor = BurnerBatchProcessor(
         burner=burner,
         dt=30,
@@ -86,18 +150,15 @@ def test_batch_processor(dataloader):
     )
     assert batch_processor.dt == 30
 
-    pred = torch.stack([dataset[1], dataset[0]])
-    true = torch.stack([dataset[0], dataset[1]])
-
-    input_tensor2, output_tensor2 = batch_processor(pred, true, epoch=10, batch_idx=11, t=90)
-
-    input_tensor_expected = torch.load("tests/baseline/batch_processor/input_autoreg.pt")
-    output_tensor_expected = torch.load("tests/baseline/batch_processor/output_autoreg.pt")
-
-    assert (input_tensor == input_tensor_expected).all()
-    assert (input_tensor2 == input_tensor_expected).all()
-    assert (output_tensor == output_tensor_expected[:, 0:1]).all()
-    assert (output_tensor2 == output_tensor_expected[:, 0:1]).all()
+    t = 90
+    input_tensor2, output_tensor2, crop2 = batch_processor(
+        pred_padded, true, epoch=10, batch_idx=11, t=t
+    )
+    expected_input, expected_target = expected_gt(true, t, 30)
+    expected_input[:, :13] = pred
+    assert crop2 == crop
+    assert torch.equal(crop_to_original(input_tensor2, crop2), expected_input)
+    assert torch.equal(crop_to_original(output_tensor2, crop2), expected_target)
 
 
 def test_trainer(dataloader):
@@ -381,9 +442,9 @@ def test_validate_iou_perfect_predictor(dataloader):
             self.device = inner.device
 
         def __call__(self, *args, **kwargs):
-            inputs, targets = self._inner(*args, **kwargs)
+            inputs, targets, crop = self._inner(*args, **kwargs)
             state["targets"] = targets
-            return inputs, targets
+            return inputs, targets, crop
 
     wrapped = _TargetCapturingProcessor(proc)
     model = _PerfectModel()
@@ -446,9 +507,9 @@ def test_validate_records_positions_across_batches(dataloader):
             self.device = inner.device
 
         def __call__(self, *args, **kwargs):
-            inputs, targets = self._inner(*args, **kwargs)
+            inputs, targets, crop = self._inner(*args, **kwargs)
             state["targets"] = targets
-            return inputs, targets
+            return inputs, targets, crop
 
     wrapped = _TargetCapturingProcessor(proc)
     model = _PerfectModel()
@@ -517,11 +578,11 @@ def test_train_step1_self_input_seeded_with_gt(dataloader):
             self.device = inner.device
 
         def __call__(self, *args, **kwargs):
-            inputs, targets = self._inner(*args, **kwargs)
+            inputs, targets, crop = self._inner(*args, **kwargs)
             if state["step"] == 0:
                 state["step1_inputs"] = inputs
             state["step"] += 1
-            return inputs, targets
+            return inputs, targets, crop
 
     wrapped = _RecordingProcessor(proc)
 

@@ -136,8 +136,11 @@ class _GrowingStub(torch.nn.Module):
     def forward(self, x):
         b, _, h, w = x.shape
         out = torch.zeros((b, 1, h, w), dtype=x.dtype)
+        # Emit in the centered crop's coordinates: (160 - 135) // 2 = 12.
+        offset = (h - 135) // 2
         r = 10 * (self.calls % 4)
-        out[:, :, r:r + 10, r:r + 10] = 1.0
+        out[:, :, offset + r:offset + r + 10,
+            offset + r:offset + r + 10] = 1.0
         self.calls += 1
         return [out + self.dummy * 0.0]
 

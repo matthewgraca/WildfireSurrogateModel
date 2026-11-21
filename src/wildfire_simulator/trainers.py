@@ -5,15 +5,40 @@ from tqdm import tqdm
 
 import numpy as np
 
-def _pad_to_multiple(tensor, multiple=32):
-    _, _, h, w = tensor.shape
-    pad_h = (multiple - h % multiple) % multiple
-    pad_w = (multiple - w % multiple) % multiple
+def pad_to_multiple_center(tensor, multiple=32):
+    """Pad the last two dimensions symmetrically to a multiple of ``multiple``.
+
+    Returns the padded tensor and a crop tuple ``(top, left, height, width)``
+    that :func:`crop_to_original` uses to recover the original spatial extent.
+    The padding is split as evenly as possible, so odd padding puts the extra
+    row/column on the bottom/right.
+    """
+    height, width = tensor.shape[-2:]
+    pad_h = (-height) % multiple
+    pad_w = (-width) % multiple
     if pad_h == 0 and pad_w == 0:
-        return tensor, h, w
-    # pad last dim (width) then second-last (height)
-    padded = F.pad(tensor, (0, pad_w, 0, pad_h))
-    return padded, h, w
+        return tensor, (0, 0, height, width)
+    top = pad_h // 2
+    left = pad_w // 2
+    padded = F.pad(tensor, (left, pad_w - left, top, pad_h - top))
+    return padded, (top, left, height, width)
+
+
+def crop_to_original(tensor, crop):
+    """Crop the last two dimensions using a ``pad_to_multiple_center`` crop."""
+    top, left, height, width = crop
+    return tensor[..., top:top + height, left:left + width]
+
+
+def center_crop(tensor, height, width):
+    """Crop a centered ``height x width`` window from the last two dimensions.
+
+    Used when the tensor may already be padded by an unknown amount (for
+    example a rollout state handed back to the batch processor).
+    """
+    top = (tensor.shape[-2] - height) // 2
+    left = (tensor.shape[-1] - width) // 2
+    return tensor[..., top:top + height, left:left + width]
 
 
 class BurnerBatchProcessor:
@@ -66,7 +91,7 @@ class BurnerBatchProcessor:
         if self.eval:
             # Crop pred back to original spatial dims so the time channel and
             # final padding behave identically to the non-eval path.
-            in_frames = pred[:, :, :H, :W]
+            in_frames = center_crop(pred, H, W)
         else:
             prob = self.sampler.get_prob(epoch)
             use_pred_mask = torch.tensor(
@@ -74,7 +99,7 @@ class BurnerBatchProcessor:
                 dtype=torch.bool, device=self.device
             ).view(N, 1, 1, 1)
             # Crop pred to true's spatial dimensions for torch.where
-            pred_cropped = pred[:, :, :H, :W]
+            pred_cropped = center_crop(pred, H, W)
             in_frames = torch.where(use_pred_mask, pred_cropped, burned_t)
 
         # --- Append time channel at original spatial dims (on device) ---
@@ -87,11 +112,11 @@ class BurnerBatchProcessor:
         # --- Extract target (mask channel only of burned_dt) ---
         targets = burned_dt[:, 0:1]  # (N, 1, H, W)
 
-        # --- Pad spatial dims to multiple of 32 ---
-        inputs, _, _ = _pad_to_multiple(inputs, multiple=32)
-        targets, _, _ = _pad_to_multiple(targets, multiple=32)
+        # --- Symmetrically pad spatial dims to a multiple of 32 ---
+        inputs, crop = pad_to_multiple_center(inputs, multiple=32)
+        targets, _ = pad_to_multiple_center(targets, multiple=32)
 
-        return inputs, targets
+        return inputs, targets, crop
 
 
 class ForwardBurnTrainer:
@@ -167,14 +192,14 @@ class ForwardBurnTrainer:
             # substitutes this state for the model's previous output; an
             # all-zero init would erase the landscape and fire seed for
             # self-driven samples.
-            preds_padded = batch.to(self.device).clone()
-            not_burnt = preds_padded[:, 1:2, :, :] > dt
-            preds_padded[:, 0:1][not_burnt] = 0.0
-            preds_padded[:, 1:2][not_burnt] = 0.0
+            pred_state = batch.to(self.device).clone()
+            not_burnt = pred_state[:, 1:2, :, :] > dt
+            pred_state[:, 0:1][not_burnt] = 0.0
+            pred_state[:, 1:2][not_burnt] = 0.0
 
             for t in np.arange(dt, self.max_t, dt):
-                inputs, targets = self.train_batch_processor(
-                    preds_padded, batch, epoch=epoch, batch_idx=batch_idx, t=t
+                inputs, targets, crop = self.train_batch_processor(
+                    pred_state, batch, epoch=epoch, batch_idx=batch_idx, t=t
                 )
                 # inputs and targets are already on device (batch processor handles it)
 
@@ -188,14 +213,18 @@ class ForwardBurnTrainer:
                 loss.backward()
                 self.optimizer.step()
 
-                # Update preds for next time step (stay on device)
-                preds_padded = inputs[:, :13, :, :].detach().clone()
+                # Update the unpadded state for the next time step (stay on device)
+                pred_state = crop_to_original(
+                    inputs[:, :13, :, :], crop
+                ).detach().clone()
                 # Threshold predicted mask to binary
-                pred_mask = (pred_out[:, 0:1].detach() > 0.5).float()
-                preds_padded[:, 0:1, :, :] = pred_mask
+                pred_mask = crop_to_original(
+                    pred_out[:, 0:1].detach() > 0.5, crop
+                ).float()
+                pred_state[:, 0:1, :, :] = pred_mask
                 # Deterministic FAT update: newly burned pixels get arrival time = t + dt
-                newly_burned = (pred_mask == 1) & (preds_padded[:, 1:2, :, :] == 0)
-                preds_padded[:, 1:2, :, :][newly_burned] = t + dt
+                newly_burned = (pred_mask == 1) & (pred_state[:, 1:2, :, :] == 0)
+                pred_state[:, 1:2, :, :][newly_burned] = t + dt
 
                 total_loss += loss.item() * N / num_steps
 
@@ -227,7 +256,7 @@ class ForwardBurnTrainer:
         recorded = {} if record_set is not None else None
         with torch.no_grad():
             for batch_idx, batch in enumerate(pbar):
-                preds_padded = None
+                pred_state = None
 
                 dt = self.val_batch_processor.dt
                 num_steps = len(np.arange(dt, self.max_t, dt))
@@ -239,7 +268,6 @@ class ForwardBurnTrainer:
                 true_fat = batch[:, 1:2].to(self.device)
 
                 N = batch.size(0)
-                H, W = batch.shape[-2], batch.shape[-1]
 
                 local_rec = None
                 if record_set is not None:
@@ -254,7 +282,7 @@ class ForwardBurnTrainer:
                         local_rec = None
 
                 for t in np.arange(dt, self.max_t, dt):
-                    if preds_padded is None:
+                    if pred_state is None:
                         # Initialize with burned state at dt (gives model
                         # the initial fire seed, matching training behavior)
                         pred_input = batch.to(self.device).clone()
@@ -262,9 +290,9 @@ class ForwardBurnTrainer:
                         pred_input[:, 0:1][not_burnt] = 0.0
                         pred_input[:, 1:2][not_burnt] = 0.0
                     else:
-                        pred_input = preds_padded
+                        pred_input = pred_state
 
-                    inputs, targets = self.val_batch_processor(
+                    inputs, targets, crop = self.val_batch_processor(
                         pred_input,
                         batch,
                         epoch=epoch,
@@ -280,14 +308,18 @@ class ForwardBurnTrainer:
                     loss = self.loss_fn(pred_out, targets)
                     batch_loss += loss.item()
 
-                    # Update preds for next time step (stay on device)
-                    preds_padded = inputs[:, :13, :, :].detach().clone()
+                    # Update the unpadded state for the next time step
+                    pred_state = crop_to_original(
+                        inputs[:, :13, :, :], crop
+                    ).detach().clone()
                     # Threshold predicted mask to binary
-                    pred_mask = (pred_out[:, 0:1].detach() > 0.5).float()
-                    preds_padded[:, 0:1, :, :] = pred_mask
+                    pred_mask = crop_to_original(
+                        pred_out[:, 0:1].detach() > 0.5, crop
+                    ).float()
+                    pred_state[:, 0:1, :, :] = pred_mask
                     # Deterministic FAT update: newly burned pixels get arrival time = t + dt
-                    newly_burned = (pred_mask == 1) & (preds_padded[:, 1:2, :, :] == 0)
-                    preds_padded[:, 1:2, :, :][newly_burned] = t + dt
+                    newly_burned = (pred_mask == 1) & (pred_state[:, 1:2, :, :] == 0)
+                    pred_state[:, 1:2, :, :][newly_burned] = t + dt
 
                     # Record (mask, FAT) state at t + dt for the tracked
                     # samples: predicted state, plus the ground-truth burn
@@ -297,7 +329,7 @@ class ForwardBurnTrainer:
                         for i in local_rec:
                             rec = recorded[position + i]
                             rec['pred_history'].append(
-                                preds_padded[i, :2, :H, :W].detach().cpu()
+                                pred_state[i, :2].detach().cpu()
                             )
                             gt_mask = true_mask[i].clone()
                             gt_fat = true_fat[i].clone()
@@ -314,7 +346,7 @@ class ForwardBurnTrainer:
                 # the window iff FAT <= max_t).
                 gt_final_mask = true_mask.clone()
                 gt_final_mask[true_fat > self.max_t] = 0.0
-                pred_final = preds_padded[:, 0:1, :H, :W]
+                pred_final = pred_state[:, 0:1]
                 intersection = (pred_final * gt_final_mask).sum()
                 union = ((pred_final + gt_final_mask) > 0).sum()
                 iou_sum += (intersection / (union + 1e-8)).item() * N

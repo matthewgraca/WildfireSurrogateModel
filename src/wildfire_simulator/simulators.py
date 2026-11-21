@@ -1,27 +1,29 @@
 import torch
 import copy
 import numpy as np
-import torch.nn.functional as F
+
+from wildfire_simulator.trainers import crop_to_original, pad_to_multiple_center
+
 
 def fire_burn_step(t, model, inputs, dt=None):
     inputs = copy.deepcopy(inputs)
     inputs = torch.cat((inputs, torch.full((1, 1, 500, 500), t, device=inputs.device)), dim=1)
-    inputs = F.pad(inputs, (6, 6, 6, 6, 0, 0), mode='constant', value=0)
+    inputs, crop = pad_to_multiple_center(inputs, 32)
     with torch.no_grad():
         pred = model(inputs)
         if isinstance(pred, (list, tuple)):
             pred = pred[0]
         # pred shape: (1, C, H, W) where C=1 for mask-only model
-        # Threshold mask to binary
-        pred_mask = (pred[0, 0].detach() > 0.5).float()
-        # Update mask in unpadded region
-        inputs[0, 0, 6:-6, 6:-6] = pred_mask[6:-6, 6:-6]
+        # Threshold mask to binary, then return to the original spatial extent
+        pred_mask = (crop_to_original(pred[0, 0].detach(), crop) > 0.5).float()
+        inputs = crop_to_original(inputs, crop)
+        inputs[0, 0] = pred_mask
         # Deterministic FAT update: newly burned pixels get arrival time = t + dt
         if dt is not None:
-            current_fat = inputs[0, 1, 6:-6, 6:-6]
-            newly_burned = (pred_mask[6:-6, 6:-6] == 1) & (current_fat == 0)
-            inputs[0, 1, 6:-6, 6:-6][newly_burned] = t + dt
-    return inputs[:, :13, 6:-6, 6:-6]
+            current_fat = inputs[0, 1]
+            newly_burned = (pred_mask == 1) & (current_fat == 0)
+            inputs[0, 1][newly_burned] = t + dt
+    return inputs[:, :13]
 
 
 class ForwardBurnSimulator:

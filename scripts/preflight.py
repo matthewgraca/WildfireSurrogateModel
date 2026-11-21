@@ -27,7 +27,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from wildfire_simulator.models import MK_UNet_Regression
 from wildfire_simulator.forward_burn_process import ForwardBurnProcess
-from wildfire_simulator.trainers import ForwardBurnTrainer, BurnerBatchProcessor
+from wildfire_simulator.trainers import (
+    BurnerBatchProcessor,
+    ForwardBurnTrainer,
+    crop_to_original,
+)
 from wildfire_simulator.datasets import build_multiscene_dataset, TransformedDataset
 from wildfire_simulator.transforms import MinMaxPerChannel
 from wildfire_simulator.simulators import ForwardBurnSimulator, fire_burn_step
@@ -74,9 +78,9 @@ def check_overfit(model, dataset, transform, device, dt, max_t):
         epoch_loss = 0.0
         for batch in loader:
             N = batch.size(0)
-            preds_padded = torch.zeros(N, 13, 512, 512, device=device)
+            pred_state = torch.zeros(N, 13, 500, 500, device=device)
             for t in np.arange(dt, max_t, dt):
-                inputs, targets = batch_processor(preds_padded, batch, epoch=epoch, batch_idx=0, t=t)
+                inputs, targets, crop = batch_processor(pred_state, batch, epoch=epoch, batch_idx=0, t=t)
                 optimizer.zero_grad()
                 pred_out = model_copy(inputs)
                 if isinstance(pred_out, (list, tuple)):
@@ -86,11 +90,13 @@ def check_overfit(model, dataset, transform, device, dt, max_t):
                 optimizer.step()
 
                 # Deterministic FAT update
-                pred_mask = (pred_out[:, 0:1].detach() > 0.5).float()
-                preds_padded = inputs[:, :13].detach().clone()
-                preds_padded[:, 0:1] = pred_mask
-                newly_burned = (pred_mask == 1) & (preds_padded[:, 1:2] == 0)
-                preds_padded[:, 1:2][newly_burned] = t + dt
+                pred_mask = crop_to_original(
+                    pred_out[:, 0:1].detach() > 0.5, crop
+                ).float()
+                pred_state = crop_to_original(inputs[:, :13], crop).detach().clone()
+                pred_state[:, 0:1] = pred_mask
+                newly_burned = (pred_mask == 1) & (pred_state[:, 1:2] == 0)
+                pred_state[:, 1:2][newly_burned] = t + dt
 
                 epoch_loss += loss.item()
         losses.append(epoch_loss)
@@ -119,21 +125,21 @@ def check_per_step_loss(model, dataset, transform, device, dt, max_t):
     loss_fn = nn.BCELoss()
 
     model.eval()
-    preds_padded = None
+    pred_state = None
     step_losses = []
 
     with torch.no_grad():
         times = np.arange(dt, max_t, dt)
         for step, t in enumerate(times):
-            if preds_padded is None:
+            if pred_state is None:
                 pred_input = batch.to(device).clone()
                 not_burnt = pred_input[:, 1:2, :, :] > dt
                 pred_input[:, 0:1][not_burnt] = 0.0
                 pred_input[:, 1:2][not_burnt] = 0.0
             else:
-                pred_input = preds_padded
+                pred_input = pred_state
 
-            inputs, targets = batch_processor(pred_input, batch, epoch=0, batch_idx=0, t=t)
+            inputs, targets, crop = batch_processor(pred_input, batch, epoch=0, batch_idx=0, t=t)
             pred_out = model(inputs)
             if isinstance(pred_out, (list, tuple)):
                 pred_out = pred_out[0]
@@ -142,11 +148,13 @@ def check_per_step_loss(model, dataset, transform, device, dt, max_t):
             step_losses.append(loss.item())
 
             # Deterministic FAT update
-            pred_mask = (pred_out[:, 0:1].detach() > 0.5).float()
-            preds_padded = inputs[:, :13].detach().clone()
-            preds_padded[:, 0:1] = pred_mask
-            newly_burned = (pred_mask == 1) & (preds_padded[:, 1:2] == 0)
-            preds_padded[:, 1:2][newly_burned] = t + dt
+            pred_mask = crop_to_original(
+                pred_out[:, 0:1].detach() > 0.5, crop
+            ).float()
+            pred_state = crop_to_original(inputs[:, :13], crop).detach().clone()
+            pred_state[:, 0:1] = pred_mask
+            newly_burned = (pred_mask == 1) & (pred_state[:, 1:2] == 0)
+            pred_state[:, 1:2][newly_burned] = t + dt
 
     early = np.mean(step_losses[:5])
     mid = np.mean(step_losses[20:25])
@@ -185,11 +193,11 @@ def check_gradients(model, dataset, transform, device, dt, max_t):
     optimizer = torch.optim.AdamW(model.parameters(), 5e-4)
 
     N = batch.size(0)
-    preds_padded = torch.zeros(N, 13, 512, 512, device=device)
+    pred_state = torch.zeros(N, 13, 500, 500, device=device)
 
     # Run one step
     t = dt
-    inputs, targets = batch_processor(preds_padded, batch, epoch=0, batch_idx=0, t=t)
+    inputs, targets, _ = batch_processor(pred_state, batch, epoch=0, batch_idx=0, t=t)
     optimizer.zero_grad()
     pred_out = model(inputs)
     if isinstance(pred_out, (list, tuple)):

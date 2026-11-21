@@ -22,6 +22,24 @@ def test_burn_step():
     assert (outputs[0][1] == 0.5).all()
 
 
+def test_burn_step_centers_the_prediction():
+    """A model response at the padded center must land at the original center."""
+    inputs = torch.zeros((1, 13, 500, 500))
+
+    def model(data):
+        assert data.shape == (1, 14, 512, 512)
+        out = torch.zeros((1, 1, 512, 512), device=data.device)
+        out[0, 0, 256, 256] = 0.8
+        return [out]
+
+    outputs = fire_burn_step(0, model, inputs, dt=0.5)
+
+    assert outputs.shape == (1, 13, 500, 500)
+    assert outputs[0, 0, 250, 250] == 1.0
+    assert outputs[0, 0].sum() == 1.0
+    assert outputs[0, 1, 250, 250] == 0.5
+
+
 def test_simulator():
     def model(data):
         return data * 2

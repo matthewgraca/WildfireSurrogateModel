@@ -7,6 +7,7 @@ import torch
 from finetune import metrics as rm
 from finetune.infer import (arrival_hours, build_model,
                                            rollout_fire)
+from wildfire_simulator.trainers import center_crop
 
 
 class ConstMaskModel(torch.nn.Module):
@@ -170,10 +171,10 @@ def test_rollout_feeds_its_own_mask_and_drops_observations(real_store):
                  device=torch.device("cpu"))
     chain = real_store.build_chain("V5_2020_2020_00002", 0, chain_len=None)
     frp = real_store.channels.index("frp")
-    first = model.inputs[0][0, :, :135, :135]
+    first = center_crop(model.inputs[0][0], 135, 135)
     assert torch.equal(first[0] > 0.5, torch.from_numpy(chain.perim0))
     assert (first[frp] > 0).any()                 # observations at the first step
-    second = model.inputs[1][0, :, :135, :135]
+    second = center_crop(model.inputs[1][0], 135, 135)
     assert (second[frp] == 0).all()               # none afterwards
     # the mask handed to step 2 is the union of the seed and step 1's forecast
     assert second[0].all()

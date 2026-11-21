@@ -28,7 +28,8 @@ import math
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+
+from wildfire_simulator.trainers import crop_to_original, pad_to_multiple_center
 
 _MERCATOR_EXTENT = 40075016.685578488   # EPSG:3857 world width, m
 _TILE_SIZE = 256
@@ -115,8 +116,9 @@ def build_sample(resampled_landscape, wind_u, wind_v, cy, cx,
 def fire_burn_step_wind(t, model, inputs_norm, dt, wind_u_norm, wind_v_norm):
     """One autoregressive step with per-step wind injected on channels 10/11.
 
-    Identical to ``simulators.fire_burn_step`` (padding 6, threshold 0.5,
-    ``FAT = t + dt``) except the normalized wind U/V channels are overwritten
+    Identical to ``simulators.fire_burn_step`` (symmetric padding to a multiple
+    of 32, threshold 0.5, ``FAT = t + dt``) except the normalized wind U/V
+    channels are overwritten
     before the time channel is appended, so the time-varying wind reaches the
     network every step. ``inputs_norm`` is ``(1, 13, 500, 500)`` normalized;
     ``wind_u_norm``/``wind_v_norm`` are ``(500, 500)`` normalized grids.
@@ -130,18 +132,19 @@ def fire_burn_step_wind(t, model, inputs_norm, dt, wind_u_norm, wind_v_norm):
         (inputs, torch.full((1, 1, _CROP, _CROP), t, device=inputs.device)),
         dim=1,
     )  # (1, 14, 500, 500)
-    inputs = F.pad(inputs, (6, 6, 6, 6, 0, 0), mode="constant", value=0)
+    inputs, crop = pad_to_multiple_center(inputs, 32)
     with torch.no_grad():
         pred = model(inputs)
         if isinstance(pred, (list, tuple)):
             pred = pred[0]
-        pred_mask = (pred[0, 0].detach() > 0.5).float()
-        inputs[0, 0, 6:-6, 6:-6] = pred_mask[6:-6, 6:-6]
+        pred_mask = (crop_to_original(pred[0, 0].detach(), crop) > 0.5).float()
+        inputs = crop_to_original(inputs, crop)
+        inputs[0, 0] = pred_mask
         if dt is not None:
-            current_fat = inputs[0, 1, 6:-6, 6:-6]
-            newly_burned = (pred_mask[6:-6, 6:-6] == 1) & (current_fat == 0)
-            inputs[0, 1, 6:-6, 6:-6][newly_burned] = t + dt
-    return inputs[:, :13, 6:-6, 6:-6]
+            current_fat = inputs[0, 1]
+            newly_burned = (pred_mask == 1) & (current_fat == 0)
+            inputs[0, 1][newly_burned] = t + dt
+    return inputs[:, :13]
 
 
 # ---------------------------------------------------------------------------

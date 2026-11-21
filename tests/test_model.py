@@ -1,9 +1,9 @@
 import torch
-import torch.nn.functional as F
 
 from wildfire_simulator.datasets import WildfireDataset
 from wildfire_simulator.forward_burn_process import ForwardBurnProcess
 from wildfire_simulator.models import MK_UNet_Regression
+from wildfire_simulator.trainers import pad_to_multiple_center
 
 def test_model(dataloader):
     torch.manual_seed(42)
@@ -19,7 +19,7 @@ def test_model(dataloader):
 
     burner = ForwardBurnProcess()
     input_tensor = burner(dataset[0], 30)
-    input_tensor = F.pad(input_tensor, (6, 6, 6, 6, 0, 0), mode='constant', value=0)
+    input_tensor, _ = pad_to_multiple_center(input_tensor, 32)
 
     time = torch.tensor(30.0).view(1, 1, 1).expand(1, 512, 512)
     input_tensor = torch.cat([input_tensor, time])

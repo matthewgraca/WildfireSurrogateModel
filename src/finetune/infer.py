@@ -19,7 +19,8 @@ import torch
 
 from finetune import dataset as rd
 from finetune.trainer import HOURS_PER_T_UNIT
-from wildfire_simulator.trainers import _pad_to_multiple
+from wildfire_simulator.trainers import (crop_to_original,
+                                         pad_to_multiple_center)
 
 # Wind channels shown by the wind-coherence figure: terrain-adjusted
 # (WindNinja) wind is what drives the local spread, so it is preferred, with
@@ -117,11 +118,11 @@ def rollout_fire(model, store, fire_id, device=None, chain=None) -> "FireRollout
         t_ch = (t_hours[k] / HOURS_PER_T_UNIT).view(1, 1)
         t_ch = t_ch.expand(1, 1, H, W)
         inputs = torch.cat([inp, t_ch], dim=1)
-        inputs, _, _ = _pad_to_multiple(inputs, 32)
+        inputs, crop = pad_to_multiple_center(inputs, 32)
         out = model(inputs)
         if isinstance(out, (list, tuple)):
             out = out[0]
-        pred_mask = out[0, 0, :H, :W] > 0.5          # (H, W)
+        pred_mask = crop_to_original(out[0, 0], crop) > 0.5   # (H, W)
         # Burned land does not unburn (ROLLOUT.md's inference loop).
         state = state | pred_mask
         preds.append(state.cpu().numpy().copy())

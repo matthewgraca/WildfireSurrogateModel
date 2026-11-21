@@ -44,7 +44,8 @@ import time
 import torch
 from tqdm import tqdm
 
-from wildfire_simulator.trainers import _pad_to_multiple
+from wildfire_simulator.trainers import (crop_to_original,
+                                         pad_to_multiple_center)
 from wildfire_simulator.utils import ScalarRNG
 
 # The model's time channel is ``hours / HOURS_PER_T_UNIT``. 24 h reuses the
@@ -247,9 +248,7 @@ class RealChainTrainer:
                 target = y[:, k].unsqueeze(1)              # (B, 1, H, W)
                 valid = scored[:, k].unsqueeze(1)
 
-                inputs_p, _, _ = _pad_to_multiple(inputs, 32)
-                target_p, _, _ = _pad_to_multiple(target, 32)
-                valid_p, _, _ = _pad_to_multiple(valid, 32)
+                inputs_p, crop = pad_to_multiple_center(inputs, 32)
 
                 with torch.set_grad_enabled(train):
                     # bf16 autocast for the forward only: the loss stays fp32
@@ -260,16 +259,16 @@ class RealChainTrainer:
                         pred_out = self.model(inputs_p)
                     if isinstance(pred_out, (list, tuple)):
                         pred_out = pred_out[0]
-                    pred = pred_out[:, :, :H, :W]
+                    pred = crop_to_original(pred_out, crop)
 
                     # The loss always sees fp32: autocast may hand back a bf16
                     # prediction, and a loss that mixes dtypes (BCELoss) would
                     # fail, while the mask path needs an exact threshold.
-                    valid_f = valid_p[:, :, :H, :W].to(torch.float32)
+                    valid_f = valid.to(torch.float32)
                     # Zero the unscored cells in *both* sides: the loss then
                     # sees exactly the scored region (Dice's intersection and
                     # cardinalities are all masked).
-                    target_m = target_p[:, :, :H, :W] * valid_f
+                    target_m = target * valid_f
                     pred_m = pred.float() * valid_f
                     loss = self.loss_fn(pred_m[sel], target_m[sel])
 
