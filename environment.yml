@@ -25,6 +25,7 @@ dependencies:
   - python
   - pip
   - numpy
+  - h5py
   - pytorch
   - scipy
   - timm

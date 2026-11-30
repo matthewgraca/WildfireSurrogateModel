@@ -155,7 +155,9 @@ def test_no_gradient_flows_through_the_state_handed_to_the_next_step(real_store)
 # ---------------------------------------------------------------------------
 # masking
 # ---------------------------------------------------------------------------
-def test_loss_sees_only_scored_cells(real_store):
+def test_loss_sees_every_canvas_cell(real_store):
+    """Chains are cut from the canvas at one window, so no cell is unscored and
+    the loss sees the whole 135x135 target."""
     loss = CaptureLoss()
     model = RecordingModel()
     trainer = _trainer(real_store, model, loss, ConstSampler(1.0))
@@ -163,15 +165,13 @@ def test_loss_sees_only_scored_cells(real_store):
 
     chain = real_store.build_chain(FIRE_B, 0, chain_len=3)
     assert len(loss.calls) == chain.length
-    with_unscored = 0
-    for k, (pred, target) in enumerate(loss.calls):
+    for k, (_pred, target) in enumerate(loss.calls):
         valid = torch.from_numpy(chain.scored[k])[None, None]
-        assert (pred[~valid] == 0).all()          # nothing leaks from unscored cells
-        assert (target[~valid] == 0).all()
-        assert (target[valid] > 0).any()          # the truth survives
-        if not valid.all():
-            with_unscored += 1
-    assert with_unscored >= 1, "the fixture must exercise an unscored region"
+        assert valid.all()                    # nothing to exclude
+        assert target[~valid].numel() == 0    # every target cell was kept
+        assert torch.equal(target > 0.5,
+                           torch.from_numpy(chain.y[k])[None, None])
+        assert (target > 0).any()             # the truth survives
 
 
 def test_padded_steps_are_skipped(real_store):

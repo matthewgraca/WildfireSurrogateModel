@@ -20,13 +20,13 @@ split (``split_frozen_*.json``, keys ``train``/``val``/``test``).
 
 Chains
 ------
-A chain is a contiguous run of samples laid out in its **start** sample's
-135x135 window. Later samples are cut from their own window, so their inputs and
-labels are shifted into the start window (``row0``/``col0`` per sample make the
-shift exact). Cells a later window does not cover become NaN inputs; the chain
-also carries the label-coverage mask used to exclude them from scoring. This is
-verbatim the convention in ``ROLLOUT.md`` (whose ``shift_window`` this module
-reuses, so there is a single implementation of the shift).
+A chain is a contiguous run of samples cut from the fire's canvas
+(``<root>/canvas/<fire_id>.nc``) at its **start** sample's 135x135 window: every
+step reads the same window, so all of its inputs and labels sit on one fixed
+grid and nothing is shifted (``wildfire.baseline.rollout`` does the cutting).
+Every cell of the window is therefore scoreable, so ``scored`` is all True; a
+cell the product itself has no data for stays NaN and the dataset fills it
+after normalizing, as before.
 
 Per step ``k`` (sample ``j = start + k``) the chain stores
 
@@ -35,20 +35,22 @@ Per step ``k`` (sample ``j = start + k``) the chain stores
   channel with the model's own mask when scheduled sampling draws
   "self-driven".
 * ``x[k, 1:]`` — that step's own meteorology/terrain/time (this is what makes
-  the future meteorology available to every rollout step). Channels 1..3
-  (frp, n_detections, new_fire_pixels) are satellite observations *at the input
+  the future meteorology available to every rollout step), with the forecast's
+  information cutoff applied: the weather is each step's own up to +48 h (the
+  reach of an HRRR forecast) and then frozen at the 36-48 h step's values,
+  ``wfpi``/``vhi`` hold the forecast-start maps, and channels 1..3 (frp,
+  n_detections, new_fire_pixels) are satellite observations *at the input
   time*, so they are zeroed for ``k >= 1`` (a forecast would not have them).
 * ``y[k]`` — cumulative burned truth at ``t_label(j)`` (burned land does not
   unburn: ``perim0`` joined with every label up to ``k``).
-* ``scored[k]`` — cells the real data can score: step ``j``'s own window,
-  joined with everything already burned.
+* ``scored[k]`` — cells the real data can score: the whole start window, at
+  every step.
 * ``t_hours[k]`` — hours from the chain's start input time to step ``k``'s
   input time (the model's time channel is ``t_hours / 24``; 24 h is the
   surrogate's time unit, see ``wildfire.baseline.trainer.HOURS_PER_T_UNIT``).
 
-Static channels (``cadence == "static"`` in ``channels.json``) are identical in
-every window of a fire — one landscape per fire — so they are always read from
-the start window.
+Static channels (``cadence == "static"`` in ``channels.json``) do not change in
+time, so every step carries the start window's values.
 """
 
 from __future__ import annotations
@@ -65,7 +67,8 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
-from wildfire.baseline.product import ARTIFACT_THRESHOLD, shift_window
+from wildfire.baseline import rollout as chain_ops
+from wildfire.baseline.product import ARTIFACT_THRESHOLD
 from wildfire.baseline.transforms import ZScorePerChannel
 
 WIN = 135                  # window edge (cells)
@@ -77,10 +80,6 @@ CELL_M = 330.0            # nominal cell size (m), README: "about 330 m"
 # The z-score stats the dataset was built with (mean/std/log per channel).
 DEFAULT_NORM_CACHE = "norm_cache/04c547cd280a3e4d.json"
 _STATIC_CADENCE = "static"
-# Satellite observations at the input time; unavailable to a forecast after
-# the first step (channels 1..3 of channels.json: frp, n_detections,
-# new_fire_pixels). Kept by name so a channel reorder cannot silently shift it.
-_SATELLITE_OBS_CHANNELS = ("frp", "n_detections", "new_fire_pixels")
 # The one channel the product ships without normalization statistics. It is also
 # a *nominal* FBFM40 fuel-model code (32 distinct codes, 91-189, in a 6-fire
 # sample), so z-scoring it would invent a metric distance between classes. The
@@ -140,17 +139,17 @@ def read_channels(root) -> list[dict]:
 # ---------------------------------------------------------------------------
 @dataclass
 class RealChain:
-    """One contiguous run of real-data samples, laid out in its start window.
+    """One contiguous run of real-data samples, cut at its start window.
 
-    ``x`` is raw (unnormalized) and NaN where a later window does not cover a
-    cell; ``RealChainDataset`` normalizes and fills it.
+    ``x`` is raw (unnormalized) and complete over the window; NaN survives only
+    where the product itself has no data, and the dataset fills it.
     """
 
     fire_id: str
     start: int
-    x: np.ndarray            # (L, C, WIN, WIN) float32, raw, NaN where uncovered
+    x: np.ndarray            # (L, C, WIN, WIN) float32, raw, NaN = product no-data
     y: np.ndarray            # (L, WIN, WIN) bool, cumulative burned truth
-    scored: np.ndarray       # (L, WIN, WIN) bool, cells the real data can score
+    scored: np.ndarray       # (L, WIN, WIN) bool, every cell (all True)
     perim0: np.ndarray       # (WIN, WIN) bool, observed perimeter at the start
     t_hours: np.ndarray      # (L,) float, hours from start input to step input
     extent_hours: np.ndarray  # (L,) float, hours from start input to step label
@@ -177,13 +176,10 @@ class RealDataStore:
             every channel in ``channels.json`` except ``_DEFAULT_EXCLUDED``.
         norm_stats: path to a z-score stats JSON (``{name: {mean, std, log}}``).
             ``None`` uses ``<root>/norm_cache/04c547cd280a3e4d.json``.
-        static_from_start: read ``cadence == "static"`` channels from the
-            chain's start window instead of shifting them (identical values;
-            avoids mean-filling terrain a later window does not cover).
-        cache_bytes: byte budget for the decoded per-fire ``X``/``y`` arrays
-            shared by all chains of a fire (a 12-step chain only needs 12 of a
-            fire's samples, so caching pays off across an epoch). Unused when
-            ``arrays_cache`` is given.
+        cache_bytes: byte budget for the decoded per-fire ``X``/``y`` arrays.
+            Only ``first_fire_step`` reads them (chains come from the canvas),
+            so this matters when many fires' placeholder scans run in one
+            process. Unused when ``arrays_cache`` is given.
         split_path: explicit frozen-split JSON; ``None`` globs
             ``split_frozen_*.json`` in the root.
         load_norm_stats: load the z-score statistics eagerly (default). Set
@@ -199,7 +195,7 @@ class RealDataStore:
     """
 
     def __init__(self, root, channels=None, norm_stats=None,
-                 static_from_start=True, cache_bytes=600 << 20,
+                 cache_bytes=600 << 20,
                  split_path=None, arrays_cache=None, load_norm_stats=True):
         self.root = Path(root)
         if not self.root.is_dir():
@@ -225,14 +221,10 @@ class RealDataStore:
             raise RealDataError(
                 f"unknown channels {unknown}; available: {self.channel_names_all}")
         self.channels = list(channels)
-        self.chan_idx = [self.channel_names_all.index(n) for n in self.channels]
         self.static = np.array(
             [self.channel_cadence[n] == _STATIC_CADENCE for n in self.channels],
             dtype=bool,
         )
-        self.sat_obs = np.array(
-            [n in _SATELLITE_OBS_CHANNELS for n in self.channels], dtype=bool)
-        self.static_from_start = bool(static_from_start)
 
         self.mean = self.std = self.log = None
         self.norm_stats_path = None
@@ -422,8 +414,8 @@ class RealDataStore:
     def n_samples(self, fire_id) -> int:
         """Number of 12 h samples for a fire (from ``samples.csv``, no I/O).
 
-        ``build_chain`` re-checks this against the ``.npz`` so a stale table
-        fails loudly instead of silently misaligning chains.
+        ``build_chain`` re-checks this against ``status/<fire_id>.json`` so a
+        stale table fails loudly instead of silently misaligning chains.
         """
         return int(len(self.steps(fire_id)))
 
@@ -440,10 +432,11 @@ class RealDataStore:
         return self._first_fire_step[fire_id]
 
     def _scan_first_fire_step(self, fire_id) -> int:
-        # The product's arrays are DEFLATE-compressed, so this costs one
-        # decompression. It uses the same cache ``build_chain`` does, so the
-        # fire stays in memory for the chains that follow (which is why the
-        # streaming loader can afford to call this once per fire per epoch).
+        # The only reader of the product's npz samples: chains come from the
+        # canvas, but the placeholder cutoff is defined on the observed
+        # perimeter channel. The product's arrays are DEFLATE-compressed, so this
+        # costs one decompression (memory-mapped when a decompressed mirror is
+        # configured), which is why the scan is memoized per store.
         X = self._arrays(fire_id)[0]
         counts = (X[:, :, :, 0] > 0.5).sum(axis=(1, 2))
         idx = np.flatnonzero(counts > ARTIFACT_THRESHOLD)
@@ -482,12 +475,25 @@ class RealDataStore:
     def build_chain(self, fire_id, start, chain_len=None) -> RealChain:
         """Build a chain starting at sample ``start``.
 
-        ``chain_len`` counts *steps*; ``None`` runs to the fire's last sample.
+        Every step is cut from ``<root>/canvas/<fire_id>.nc`` at ``start``'s
+        window (``wildfire.baseline.rollout``), so the whole chain is real data
+        on one grid. ``chain_len`` counts *steps*; ``None`` runs to the fire's
+        last sample.
         """
         fire_id = str(fire_id)
-        X, y = self._arrays(fire_id)
-        rows = self.steps(fire_id)
-        n = int(X.shape[0])
+        canvas = self.root / "canvas" / f"{fire_id}.nc"
+        status = self.root / "status" / f"{fire_id}.json"
+        for path in (canvas, status):
+            if not path.is_file():
+                raise RealDataError(
+                    f"missing {path}: six-day chains are cut from canvas/, not "
+                    f"samples/*.npz; re-fetch the canvas part of the product")
+        rows = chain_ops.sample_rows(fire_id, self.root)
+        n = len(rows)
+        if n != self.n_samples(fire_id):
+            raise RealDataError(
+                f"samples.csv has {self.n_samples(fire_id)} rows for {fire_id!r} "
+                f"but status/{fire_id}.json holds {n} samples; the tables disagree")
         if not 0 <= start < n:
             raise RealDataError(
                 f"start {start} outside fire {fire_id!r} ({n} samples)")
@@ -495,68 +501,32 @@ class RealDataStore:
         if L <= 0:
             raise RealDataError(f"empty chain for {fire_id!r} at start {start}")
 
-        idx = np.asarray(self.chan_idx)
-        if len(rows) != n:
+        cd = chain_ops.chain_data(
+            chain_ops.Chain(fire_id=fire_id, start=int(start), length=int(L)),
+            self.root, self.root / "canvas")
+        missing = [c for c in self.channels if c not in cd.names]
+        if missing:
             raise RealDataError(
-                f"samples.csv has {len(rows)} rows for {fire_id!r} but "
-                f"{Path(self.root, 'samples', fire_id + '.npz')} holds {n} "
-                f"samples; the tables and the sample files disagree."
-            )
-        static_local = (np.flatnonzero(self.static) if self.static_from_start
-                        else np.zeros(0, dtype=int))
-        dynamic_local = np.setdiff1d(np.arange(len(idx)), static_local)
-        frame = (int(rows.row0[start]), int(rows.col0[start]))
-        origin = [(int(rows.row0[i]), int(rows.col0[i])) for i in range(n)]
-
-        x = np.full((L, len(idx), WIN, WIN), np.nan, dtype=np.float32)
-        y_out = np.empty((L, WIN, WIN), dtype=bool)
-        scored = np.empty((L, WIN, WIN), dtype=bool)
-
-        # Static channels: one landscape per fire -> the start window covers
-        # the whole frame, so no shift (and no mean-filled terrain) is needed.
-        start_pack = X[start][:, :, idx]                      # (135, 135, C)
-        if static_local.size:
-            x[:, static_local] = np.moveaxis(
-                start_pack[:, :, static_local], -1, 0)
-
-        perim0 = X[start, :, :, 0] > 0.5
-        burned = perim0.copy()
-        ones = np.ones((WIN, WIN), dtype=bool)
-        for k in range(L):
-            j = start + k
-            if dynamic_local.size:
-                pack = X[j][:, :, idx[dynamic_local]]          # (135, 135, D)
-                shifted = shift_window(
-                    np.moveaxis(pack, -1, 0), origin[j], frame, np.nan)
-                if k > 0 and self.sat_obs.any():
-                    # satellite obs at the input time: not a forecast input
-                    shifted[self.sat_obs[dynamic_local]] = 0.0
-                x[k, dynamic_local] = shifted
-            label = shift_window(y[j] > 0, origin[j], frame, False)
-            burned = burned | label
-            y_out[k] = burned
-            scored[k] = shift_window(ones, origin[j], frame, False) | burned
-
-        # Channel 0 is the fire state before the step: perim0 at k = 0, then
-        # the cumulative truth of the previous step.
-        x[0, 0] = perim0
-        if L > 1:
-            x[1:, 0] = y_out[:-1]
-
-        t_input = [_parse_time(v) for v in rows.t_input.iloc[start:start + L]]
-        t_label = [_parse_time(v) for v in rows.t_label.iloc[start:start + L]]
+                f"canvas {canvas} lacks the requested channels {missing}")
+        idx = np.asarray([cd.names.index(c) for c in self.channels], dtype=int)
+        x = np.ascontiguousarray(cd.raw[:, idx])
+        # RealChain channel 0 is the fire state *before* the step. rollout.chain_data
+        # leaves channel 0 zero after step 0 because inference writes its own forecast
+        # there; teacher forcing needs the observed cumulative state instead.
+        x[:, 0] = np.concatenate([cd.start[None], cd.truth[:-1]], axis=0)
+        t_input = [_parse_time(v) for v in cd.t_inputs]
+        t_label = [_parse_time(v) for v in cd.t_labels]
         t0 = t_input[0]
-        t_hours = np.array([(t - t0).total_seconds() / 3600.0 for t in t_input],
-                           dtype=np.float32)
+        t_hours = np.array(
+            [(t - t0).total_seconds() / 3600.0 for t in t_input], dtype=np.float32)
         extent_hours = np.array(
             [(t - t0).total_seconds() / 3600.0 for t in t_label], dtype=np.float32)
-
         return RealChain(
-            fire_id=fire_id, start=int(start), x=x, y=y_out, scored=scored,
-            perim0=perim0, t_hours=t_hours, extent_hours=extent_hours,
+            fire_id=fire_id, start=int(start), x=x, y=cd.truth.copy(),
+            scored=np.ones(cd.truth.shape, dtype=bool), perim0=cd.start.copy(),
+            t_hours=t_hours, extent_hours=extent_hours,
             input_times=t_input, label_times=t_label,
-            frame_row0=frame[0], frame_col0=frame[1],
-        )
+            frame_row0=int(cd.frame[0]), frame_col0=int(cd.frame[1]))
 
     def transform(self) -> ZScorePerChannel:
         """Normalizer built from this store's channel stats."""
@@ -732,8 +702,8 @@ class RealChainDataset(Dataset):
 
     ``__getitem__`` returns raw, normalized, NaN-filled tensors:
 
-    * ``x`` (L, C, WIN, WIN) float32 — NaN (cells no window covered) filled with
-      0 *after* normalization, i.e. the channel mean,
+    * ``x`` (L, C, WIN, WIN) float32 — NaN (cells the product has no data for)
+      filled with 0 *after* normalization, i.e. the channel mean,
     * ``y`` (L, WIN, WIN) float32 — cumulative burned target,
     * ``scored`` (L, WIN, WIN) bool,
     * ``perim0`` (WIN, WIN) float32,

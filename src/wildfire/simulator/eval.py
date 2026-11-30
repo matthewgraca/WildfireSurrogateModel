@@ -16,8 +16,10 @@ registered metric and both figure modules work unchanged:
   per 12 wall hours = 15 burn minutes per wall hour), the same clock the real
   FEDS label times use;
 * ``truth``/``scored``/``perim0``/``t_hours``/``extent_hours`` come from the
-  real product through ``wildfire.baseline.dataset.build_full_life_chain`` (identical to
-  the learned baseline), so the two are directly comparable;
+  real product through ``wildfire.baseline.dataset`` (identical to the learned
+  baseline), so the two are directly comparable: the chain is cut at the
+  requested ``start`` sample's canvas window, or at the fire's first real sample
+  when no ``start`` is given;
 * ``nonburnable`` marks cells whose fuel cannot burn (FBFM40 91/92/93/98/99, the
   no-fuel code 0, and no-data cells) so the figures can paint them black.
 
@@ -166,11 +168,15 @@ def fuel_channel(store) -> int | None:
         else None
 
 
-def build_rollout(store, base: MttBaseline, fire_id: str) -> FireRollout:
+def build_rollout(store, base: MttBaseline, fire_id: str, start=None,
+                  length=None) -> FireRollout:
     """One fire's MTT-vs-real rollout, shaped like the learned baseline's.
 
-    Raises :class:`MttBaselineError` when the arrival field cannot be aligned to
-    the chain (missing step row, grid/orientation mismatch, window outside the
+    ``start``/``length`` select the chain: ``None`` uses the fire's full life
+    (first real sample to its last), otherwise the chain is cut at sample
+    ``start`` (``length`` steps, ``None`` = to the fire's end). Raises
+    :class:`MttBaselineError` when the arrival field cannot be aligned to the
+    chain (missing step row, grid/orientation mismatch, window outside the
     union grid), and lets ``wildfire.baseline.dataset`` errors through for fires the real
     product cannot chain.
     """
@@ -180,7 +186,10 @@ def build_rollout(store, base: MttBaseline, fire_id: str) -> FireRollout:
             "the store's first channel must be 'perimeter': wildfire.baseline.dataset "
             "reserves chain.x[:, 0] for the fire-state mask, so any other order "
             "makes every channel index (elev, wind, fuel) point one slot off")
-    chain = rd.build_full_life_chain(store, fire_id)
+    if start is None:
+        chain = rd.build_full_life_chain(store, fire_id)
+    else:
+        chain = store.build_chain(fire_id, int(start), chain_len=length)
     rows = _steps_for(base, fire_id)
     start_rows = rows[rows["step"] == int(chain.start)]
     if len(start_rows) != 1:

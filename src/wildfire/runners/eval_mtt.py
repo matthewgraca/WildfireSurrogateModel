@@ -11,10 +11,16 @@ baseline's ``eval_real.py`` does, so the two are directly comparable:
                         ``sim_minutes``, ``mtt_seconds``, ``filled_fraction``,
                         ``edge_burn_cells``); ``plot_duration_metrics.py`` reads
                         it unchanged
+  * ``per_window.csv`` - one row per scored window (``six_day`` only)
   * ``fires/<fire>_<id>/`` - three figures per drawn fire:
       ``final_arrival_comparison.png``  real vs MTT arrival time over terrain,
       ``wind_coherence.png``            the same with the MTT input wind quiver,
       ``direct_comparison.png``         final footprints: TP / FP / FN / seed
+
+The chains, the cuts and the aggregation come from
+``wildfire.baseline.evaluation``, so ``--eval-protocol six_day`` (independent
+six-day windows, default) and ``--eval-protocol full_life`` mean here exactly
+what they mean for the learned baseline.
 
     # the whole test set (all simulated fires in the baseline manifest)
     python -m wildfire.runners.eval_mtt \
@@ -40,6 +46,8 @@ from wildfire.metrics import real as rm  # noqa: E402
 from wildfire.simulator import eval as mtt_eval  # noqa: E402
 from wildfire.viz import baseline as rv  # noqa: E402
 from wildfire.baseline.dataset import RealDataStore  # noqa: E402
+from wildfire.baseline.evaluation import (  # noqa: E402
+    FULL_LIFE, PROTOCOLS, SIX_DAY, chain_cuts, score_windows)
 
 _DEFAULT_METRICS = ",".join(rm.DEFAULT_METRICS)
 # What the store must load: terrain for the figures, the wind the MTT sim used,
@@ -64,8 +72,8 @@ def _slug(name, fire_id):
     return f"{''.join(keep)}_{fire_id}"
 
 
-def _print_summary(summary, names):
-    print("\n=== MTT baseline summary ===")
+def _print_summary(summary, names, label="MTT baseline summary"):
+    print(f"\n=== {label} ===")
     print(f"{'metric':<22}{'mean':>10}{'median':>10}{'std':>10}"
           f"{'min':>10}{'max':>10}{'n':>6}")
     for name in names:
@@ -104,6 +112,9 @@ def main(argv=None):
                    help="score only the first N fires (debug)")
     p.add_argument("--metrics-only", action="store_true")
     p.add_argument("--vis-only", action="store_true")
+    p.add_argument("--eval-protocol", choices=PROTOCOLS, default=SIX_DAY,
+                   help="six_day = independent 6-day windows (default); "
+                        "full_life = one chain per fire")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
@@ -141,25 +152,46 @@ def main(argv=None):
     print(f"scoring {len(fire_ids)} fires")
 
     # --- metrics ----------------------------------------------------------
-    rollouts, per_fire, skipped = {}, {}, {}
+    def score_fire(fire_id):
+        """The protocol's window rollouts for one fire, in start order."""
+        return [(start, mtt_eval.build_rollout(store, base, fire_id,
+                                               start=start, length=length))
+                for start, length in chain_cuts(store, fire_id,
+                                                args.eval_protocol)]
+
+    window_rollouts, windows_by_fire, window_entries = {}, {}, []
+    per_window, per_fire, summary, summary_per_fire = {}, {}, {}, {}
+    skipped = {}
     if not args.vis_only:
         for fire_id in tqdm(fire_ids, desc="Score", unit="fire"):
             try:
-                rollout = mtt_eval.build_rollout(store, base, fire_id)
+                scored = score_fire(fire_id)
             except Exception as exc:  # noqa: BLE001 - one fire must not abort
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
                 # The reason is recorded in metrics.json so it stays auditable.
                 skipped[fire_id] = f"{type(exc).__name__}: {exc}"
                 continue
-            rollouts[fire_id] = rollout
-            per_fire[fire_id] = rm.compute_metrics(rollout, metric_names)
+            if not scored:
+                skipped[fire_id] = f"no {args.eval_protocol} window"
+                continue
+            for start, rollout in scored:
+                window_rollouts[(fire_id, start)] = rollout
+                windows_by_fire.setdefault(fire_id, []).append((start, rollout))
+                window_entries.append((fire_id, start, rollout))
+        result = (score_windows(window_entries, metric_names)
+                  if window_entries else {})
+        per_window = result.get("per_window", {})
+        per_fire = result.get("per_fire", {})
+        summary = result.get("summary", {})
+        summary_per_fire = result.get("summary_per_fire", {})
     else:
         print("skipping metrics (--vis-only)")
 
-    summary = rm.aggregate(per_fire) if per_fire else {}
-    if per_fire:
+    if per_window:
         _print_summary(summary, metric_names)
+    if summary_per_fire and args.eval_protocol == SIX_DAY:
+        _print_summary(summary_per_fire, metric_names, "per-fire means")
     if skipped:
         print(f"skipped {len(skipped)} fires: "
               f"{', '.join(f'{k} ({v})' for k, v in list(skipped.items())[:3])}"
@@ -170,30 +202,34 @@ def main(argv=None):
     if args.fire_id:
         vis_fires = list(fire_ids)
     elif args.num_visuals and not args.metrics_only:
-        pool = sorted(rollouts) or sorted(fire_ids)
+        pool = sorted(per_fire) or sorted(fire_ids)
         vis_fires = sorted(random.Random(args.seed).sample(
             pool, min(args.num_visuals, len(pool))))
     else:
         vis_fires = []
 
     written = []
+    per_fire_extra = {}
     for fire_id in vis_fires:
-        rollout = rollouts.get(fire_id)
-        if rollout is None:
-            try:
-                rollout = mtt_eval.build_rollout(store, base, fire_id)
-            except Exception as exc:  # noqa: BLE001 - reported, not fatal
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
-                print(f"  skip figure {fire_id}: {type(exc).__name__}: {exc}")
-                continue
-            rollouts[fire_id] = rollout
+        try:
+            # A figure shows one trajectory, so it always uses the fire's full
+            # life, whichever protocol scored it.
+            rollout = mtt_eval.build_rollout(store, base, fire_id)
+        except Exception as exc:  # noqa: BLE001 - reported, not fatal
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            print(f"  skip figure {fire_id}: {type(exc).__name__}: {exc}")
+            continue
         metrics = per_fire.get(fire_id)
         if metrics is None:
-            metrics = rm.compute_metrics(rollout, metric_names)
-            per_fire.setdefault(fire_id, metrics)
+            scored = score_fire(fire_id)
+            if scored:
+                extra = score_windows([(fire_id, start, r) for start, r in scored],
+                                      metric_names)
+                metrics = extra["per_fire"][str(fire_id)]
+                per_fire_extra[fire_id] = metrics
         subtitle = "   ".join(f"{k}={metrics[k]:.3f}" for k in metric_names
-                              if k in metrics)
+                              if metrics and k in metrics)
         fig_dir = out_dir / "fires" / _slug(rollout.name, fire_id)
         paths = {
             "final_arrival_comparison.png": rv.render_final_arrival_comparison(
@@ -216,11 +252,16 @@ def main(argv=None):
         "split_key": args.split_key,
         "metrics": metric_names,
         "mtt_params": params.get("mtt"),
+        "eval_protocol": args.eval_protocol,
         "n_fires": len(per_fire),
+        "n_windows": len(per_window),
         "summary": summary,
+        "summary_per_fire": summary_per_fire,
         "per_fire": per_fire,
+        "per_window": per_window if args.eval_protocol == SIX_DAY else {},
         "skipped": skipped,
         "visualized": drawn,
+        "per_fire_extra": per_fire_extra,
         "figures": written,
         "arrival_clock": {
             "pred": "MTT arrival minutes / "
@@ -233,19 +274,24 @@ def main(argv=None):
         with open(metrics_path, "w") as f:
             json.dump(payload, f, indent=2)
         keys = ["fire_id", "name", "year", "state", "county", "start_step",
-                "n_steps", "seed_cells", "real_cells", "pred_cells",
-                *_META_KEYS, *metric_names]
+                "n_steps", "n_windows", "seed_cells", "real_cells",
+                "pred_cells", *_META_KEYS, *metric_names]
         csv_path = out_dir / "per_fire.csv"
         with open(csv_path, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
             w.writeheader()
             for fire_id, m in per_fire.items():
-                rollout = rollouts[fire_id]
+                start, rollout = min(windows_by_fire[fire_id],
+                                     key=lambda win: win[0])
                 w.writerow({
                     "fire_id": fire_id, "name": rollout.name,
                     "year": rollout.year, "state": rollout.state,
-                    "county": rollout.county, "start_step": rollout.start_step,
-                    "n_steps": rollout.n_steps, "seed_cells": rollout.seed_cells,
+                    "county": rollout.county, "start_step": start,
+                    "n_steps": (rollout.n_steps
+                                if args.eval_protocol == FULL_LIFE
+                                else store.n_samples(fire_id)),
+                    "n_windows": len(windows_by_fire[fire_id]),
+                    "seed_cells": rollout.seed_cells,
                     "real_cells": rollout.n_cells,
                     "pred_cells": rollout.pred_cells,
                     **{k: rollout.meta.get(k) for k in _META_KEYS},
@@ -253,6 +299,32 @@ def main(argv=None):
                 })
         print(f"\nwrote {metrics_path}")
         print(f"wrote {csv_path}")
+        if args.eval_protocol == SIX_DAY:
+            window_csv = out_dir / "per_window.csv"
+            window_keys = ["fire_id", "name", "year", "state", "county",
+                           "window_start", "window_len", "seed_cells",
+                           "real_cells", "pred_cells", *_META_KEYS,
+                           *metric_names]
+            with open(window_csv, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=window_keys,
+                                   extrasaction="ignore")
+                w.writeheader()
+                for (fire_id, start), rollout in sorted(window_rollouts.items()):
+                    m = per_window.get(f"{fire_id}@{int(start)}")
+                    if m is None:
+                        continue
+                    w.writerow({
+                        "fire_id": fire_id, "name": rollout.name,
+                        "year": rollout.year, "state": rollout.state,
+                        "county": rollout.county, "window_start": start,
+                        "window_len": rollout.n_steps,
+                        "seed_cells": rollout.seed_cells,
+                        "real_cells": rollout.n_cells,
+                        "pred_cells": rollout.pred_cells,
+                        **{k: rollout.meta.get(k) for k in _META_KEYS},
+                        **m,
+                    })
+            print(f"wrote {window_csv}")
         print(f"figures: {out_dir / 'fires'}")
     return 0
 

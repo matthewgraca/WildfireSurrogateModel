@@ -3,6 +3,17 @@
 Throughput measurements for the real-data baseline and the optional
 decompressed sample mirror.
 
+> **Scope note.** These numbers were measured while chains were cut from
+> `samples/<fire_id>.npz`. Chains are now cut from `canvas/<fire_id>.nc` (HDF5,
+> read by slices, no DEFLATE inflate), so the npz no longer participates in chain
+> building at all: it and the mirror below now only serve the placeholder scan
+> (`RealDataStore.first_fire_step`), one decompression per fire per process,
+> memoized. The inflate bound, the streaming loader's win and the mirror's
+> speedup below therefore describe the npz chain path this module used *before*
+> the canvas integration, not today's chain cost; the numbers are kept because
+> they are still the npz path's cost, and that path still backs
+> `first_fire_step`.
+
 ## Throughput
 
 Measured on this machine: 120 training fires, batch 8, 8 workers, chain length
@@ -111,8 +122,8 @@ python -m wildfire.runners.train_baseline --output-dir <run> --data-cache <out>
 
 - **All 55 channels are kept**, so the mirror is a drop-in for the npz: the
   channel subset stays a training-time choice, no indexing changes, and a test
-  asserts the chains built from it are bit-identical to the npz path
-  (`test_decompressed_cache_is_a_drop_in_for_the_npz`). `manifest.json` pins the
+  asserts a mirror-backed store itemizes identically to the npz path
+  (`test_decompressed_cache_does_not_change_the_chains`). `manifest.json` pins the
   source root, the dtype and a **per-fire fingerprint (size + mtime) of the
   source npz**, so a cache built from another dataset, a mixed-dtype cache, or a
   mirror left behind by a *rebuilt* product all fail loudly at the first read

@@ -28,7 +28,8 @@ small. Reported together, the pair separates over-prediction (precision
 collapses, recall stays high) from missed spread (the reverse).
 
 All four are averaged over the validation set and written to
-`<out>/metrics.json` (+ `<out>/per_fire.csv`). Evaluation is **deterministic**:
+`<out>/metrics.json` (+ `<out>/per_fire.csv`, and `<out>/per_window.csv` under
+the default `six_day` protocol). Evaluation is **deterministic**:
 `eval_baseline` disables cuDNN autotuning and enables deterministic kernels,
 because a timing-based convolution-algorithm choice otherwise flips cells whose
 probability sits at the 0.5 mask threshold — measured at 43 of 109 val fires, up

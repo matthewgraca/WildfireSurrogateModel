@@ -43,12 +43,18 @@ Output layout:
 
 `wildfire.runners.eval_mtt` reads that tree and the real product, matches each
 fire's arrival field to the real labels, and writes metrics plus the same
-per-fire figures the learned baseline produces.
+per-fire figures the learned baseline produces. It shares the chains, the window
+cuts and the aggregation with `eval_baseline` (`wildfire.baseline.evaluation`),
+so `--eval-protocol six_day` (independent six-day windows, the default) and
+`full_life` (one chain per fire) mean here exactly what they mean there; the
+arrival thresholds are looked up per chain start, so either protocol slices the
+same simulated field.
 
 ```bash
 python -m wildfire.runners.eval_mtt \
   --baseline-dir /mnt/wildfire/surrogate-model/mtt-baseline \
-  --real-data /mnt/wildfire/real-data/v5_wildfires_2026-10-08
+  --real-data /mnt/wildfire/real-data/v5_wildfires_2026-10-08 \
+  --eval-protocol six_day
 ```
 
 Metric definitions are in [metrics](metrics.md); the figures are the

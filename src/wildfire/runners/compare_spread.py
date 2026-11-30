@@ -138,8 +138,7 @@ def main(argv=None):
     start_step = (args.start_step if args.start_step is not None
                   else rp.first_fire_step(samples_npz))
     steps = _compute_steps(rows, start, end, start_step, args.steps, tz_name)
-    chain = rp.load_chain(fire_id, samples_csv, samples_npz, start_step, steps,
-                          tz_name=tz_name)
+    chain = rp.load_chain(fire_id, real_data, start_step, steps, tz_name=tz_name)
     print(f"  tz={tz_name}  chain: start_step={start_step} steps={steps} "
           f"truths={len(chain.truth_times)}")
 

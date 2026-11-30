@@ -198,8 +198,8 @@ def test_rollout_scores_perfectly(mtt_base, store):
 
 
 def test_rollout_handles_a_drifting_window(mtt_base, store):
-    # fire B's third window jumps 60 rows north: cells it does not cover are
-    # unscored, and the accumulated truth must still match the MTT field.
+    # fire B's third sample jumps 60 rows north; the chain is still cut at the
+    # start window, so the accumulated truth must match the MTT field there.
     from wildfire.metrics import real as rm
 
     rollout = me.build_rollout(store, mtt_base, "V5_2020_2020_00002")

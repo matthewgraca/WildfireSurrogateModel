@@ -11,9 +11,10 @@ produces per-step / final IoU plus side-by-side spread and arrival visuals.
 The model's raw per-step masks (``rollout.npz`` ``masks``) are used as the
 honest prediction; the cleaned largest-component perimeter that
 ``wildfire.runners.infer_real`` derives for its CAL FIRE comparison is **not** used here.
-Only the fire-spread portion of the real samples (per-step observed perimeter
-channel 0 of ``X``, the ``y`` label, timestamps and window corners) is read; the
-54 training-feature channels are ignored.
+Only the fire-spread portion of the real product is read (the observed
+perimeter and label per step, the timestamps and the window corners), from the
+fire's canvas ``canvas/<fire_id>.nc`` and sample table; the rest of the
+channels are ignored.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 # The repo's stray PROJ_LIB/PROJ_DATA (bundled Windows GDAL data) must be
 # neutralized before any pyproj import, exactly as the farsite tools do.
@@ -29,6 +31,8 @@ for _proj_key in ("PROJ_LIB", "PROJ_DATA"):
 
 import numpy as np
 import pandas as pd
+
+from wildfire.baseline import rollout as chain_ops
 
 WIN = 135          # real-data per-step window edge (cells)
 CELL_DEG = 0.003   # real-data cell size in degrees
@@ -204,32 +208,17 @@ def load_fire(fires_csv, name=None, year=None, disambiguator=None,
         f"--fire-id/--inc/--state/--county\n{cands}")
 
 
-def shift_window(a, src, dst, fill):
-    """Move a ``(..., H, W)`` array between windows with corners ``src``/``dst``.
-
-    Verbatim from ROLLOUT.md.
-    """
-    dr, dc = dst[0] - src[0], dst[1] - src[1]
-    H, W = a.shape[-2:]
-    out = np.full(a.shape, fill, dtype=a.dtype)
-    r0, r1 = max(0, -dr), min(H, H - dr)
-    c0, c1 = max(0, -dc), min(W, W - dc)
-    if r0 < r1 and c0 < c1:
-        out[..., r0:r1, c0:c1] = a[..., r0 + dr:r1 + dr, c0 + dc:c1 + dc]
-    return out
-
-
 @dataclass
 class Chain:
-    """A real-data chain laid out in its start window.
+    """A real-data chain cut at its start window.
 
-    ``truths[0]`` is the *initial observed perimeter* (the small ignition fire)
-    at ``truth_times[0]`` (the start sample's ``t_input``); ``truths[k]`` for
-    ``k >= 1`` is the cumulative burned map at the ``k``-th label time. All
-    times are naive UTC.
+    ``truths[0]`` is the *initial observed perimeter* at ``truth_times[0]``
+    (the start sample's ``t_input``); ``truths[k]`` for ``k >= 1`` is the
+    cumulative burned map at the ``k``-th label time, all on the one grid the
+    fire's canvas is cut at for the start step. All times are naive UTC.
     """
     truths: np.ndarray       # (n, WIN, WIN) bool; frame 0 = initial perimeter
-    scored: np.ndarray       # (n, WIN, WIN) bool; cells the real data can score
+    scored: np.ndarray       # (n, WIN, WIN) bool; every cell is scoreable
     truth_times: list        # (n,) naive UTC datetimes
     grid: dict               # lat0, lon0, row0, col0, cell for the start window
     start_perim: np.ndarray  # (WIN, WIN) bool; observed perimeter at the start step
@@ -244,51 +233,35 @@ def first_fire_step(samples_npz, threshold=ARTIFACT_THRESHOLD) -> int:
     return int(idx[0]) if idx.size else 0
 
 
-def load_chain(fire_id, samples_csv, samples_npz, start_step, steps,
-               tz_name=None) -> Chain:
+def load_chain(fire_id, root, start_step, steps, tz_name=None) -> Chain:
     """Build a cumulative-burned chain in the start window.
 
-    Follows ROLLOUT.md except that frame 0 is the *initial observed perimeter*
-    at the start sample's ``t_input``, then each label is accumulated. When
-    ``tz_name`` (IANA zone) is given, the real-data local timestamps are
-    converted to UTC; otherwise they are assumed already UTC.
+    Every step is cut from ``<root>/canvas/<fire_id>.nc`` at ``start_step``'s
+    window (``wildfire.baseline.rollout``), so all of them share one grid and
+    every cell is real data. Frame 0 is the *initial observed perimeter* at the
+    start sample's ``t_input``, then each label is accumulated. When ``tz_name``
+    (IANA zone) is given, the real-data local timestamps are converted to UTC;
+    otherwise they are assumed already UTC.
     """
-    z = np.load(samples_npz)
-    X, y = z["X"], z["y"]
-    rows = pd.read_csv(samples_csv)
-    rows = rows[rows["fire_id"].astype(str) == str(fire_id)]
-    rows = rows.sort_values("step").reset_index(drop=True)
-    origin = list(zip(rows["row0"].astype(int), rows["col0"].astype(int)))
-    if start_step >= len(X):
-        raise ValueError(f"start_step {start_step} beyond {len(X)} samples")
-    L = min(int(steps), len(X) - start_step)
+    root = Path(root)
+    n = len(chain_ops.sample_rows(str(fire_id), root))
+    if start_step >= n:
+        raise ValueError(f"start_step {start_step} beyond {n} samples")
+    L = min(int(steps), n - int(start_step))
     if L <= 0:
         raise ValueError("chain length <= 0")
-
-    frame = origin[start_step]
-    start_perim = X[start_step, :, :, 0] > 0.5
-    # frame 0 = the initial observed fire (the small ignition perimeter)
-    truths = [start_perim.copy()]
-    scored = [np.ones((WIN, WIN), dtype=bool)]
-    truth_times = [parse_local_utc(rows.iloc[start_step]["t_input"], tz_name)]
-    burned = start_perim.copy()
-    for k in range(L):
-        j = start_step + k
-        label = shift_window(y[j] > 0, origin[j], frame, False)
-        inside = shift_window(np.ones(label.shape, bool), origin[j], frame, False)
-        burned = burned | label
-        truths.append(burned.copy())
-        scored.append(inside | burned)
-        truth_times.append(parse_local_utc(rows.iloc[j]["t_label"], tz_name))
+    cd = chain_ops.chain_data(
+        chain_ops.Chain(fire_id=str(fire_id), start=int(start_step), length=int(L)),
+        root, root / "canvas")
+    truths = np.concatenate([cd.start[None], cd.truth])
+    scored = np.ones(truths.shape, dtype=bool)
+    truth_times = [parse_local_utc(t, tz_name)
+                   for t in (cd.t_inputs[0], *cd.t_labels)]
     grid = {
-        "lat0": float(rows.iloc[start_step]["lat0"]),
-        "lon0": float(rows.iloc[start_step]["lon0"]),
-        "row0": int(rows.iloc[start_step]["row0"]),
-        "col0": int(rows.iloc[start_step]["col0"]),
-        "cell": CELL_DEG,
+        "lat0": float(cd.lat[0]), "lon0": float(cd.lon[0]),
+        "row0": int(cd.frame[0]), "col0": int(cd.frame[1]), "cell": CELL_DEG,
     }
-    return Chain(np.stack(truths), np.stack(scored), truth_times, grid,
-                 start_perim)
+    return Chain(truths, scored, truth_times, grid, cd.start.copy())
 
 
 def surrogate_extent_times(start, end, times_norm) -> list:

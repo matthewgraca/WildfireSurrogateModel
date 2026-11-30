@@ -5,7 +5,8 @@
 perimeters on VIIRS). It reuses a completed `infer_real` run and matches its
 fire (`fire.json` name/year, disambiguated by the incident-number suffix, or an
 explicit `--fire-id`/`--inc`) to a real-data folder (`fires.csv` +
-`samples.csv` + `samples/<fire_id>.npz`). Each real-data step is aligned to the
+`samples.csv`, `status/<fire_id>.json` and the fire's canvas
+`canvas/<fire_id>.nc`). Each real-data step is aligned to the
 nearest model step by real time (favoring the model slightly ahead on ties) and
 scored by cell-wise IoU over the model's crop coverage.
 

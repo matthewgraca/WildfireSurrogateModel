@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timedelta
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,8 +14,11 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # --- real-data (v5 wildfires) fixture --------------------------------------
 # A tiny synthetic root with the same layout as the real product: two fires, a
 # per-sample window origin, growing perimeters, a pre-fire FEDS placeholder on
-# one fire and a large window drift on the other.
+# one fire, a large window drift on the other, and the per-fire canvas the
+# chains are cut from (the npz samples are derived from it, so the two agree).
 WIN = 135
+CELL_DEG = 0.003
+CANVAS_SIZE = 260
 REAL_CHANNELS = [
     ("perimeter", "feds_perimeter", "at_input"),
     ("frp", "viirs_frp", "at_input"),
@@ -32,13 +36,13 @@ REAL_CHANNELS = [
 # (fire_id, name, state, county, [(row0, col0), ...])
 REAL_FIRES = [
     ("V5_2020_2020_00001", "Alpha", "CA", "Test", [(10, 20), (11, 21), (12, 21), (12, 22)]),
-    # third sample's window jumps 60 rows north: part of the start window is
-    # then uncovered (NaN inputs, unscored cells)
+    # third sample's window jumps 60 rows north: the chains still cut every
+    # step from the start window, so its cells are real data at every step
     ("V5_2020_2020_00002", "Beta", "OR", "Test", [(10, 20), (10, 20), (70, 20)]),
 ]
 
 
-def _arrival_grid(size=200):
+def _arrival_grid(size=CANVAS_SIZE):
     """Fire-grid first-burn step: band of 18 rows per step, step 0 = seed."""
     rows, cols = np.mgrid[0:size, 0:size]
     arr = np.full((size, size), -1, dtype=np.int16)
@@ -59,10 +63,13 @@ def _window(arr, row0, col0, fill=-1):
 
 @pytest.fixture(scope="session")
 def real_root(tmp_path_factory):
-    """A synthetic real-data root (fires.csv, samples.csv, channels.json, npz)."""
+    """A synthetic real-data root: tables, canvas, status and npz samples."""
     root = tmp_path_factory.mktemp("real_data")
-    (root / "samples").mkdir()
+    for sub in ("samples", "canvas", "status"):
+        (root / sub).mkdir()
     arrival = _arrival_grid()
+    lat = 40.0 + np.arange(CANVAS_SIZE) * CELL_DEG
+    lon = -120.0 + np.arange(CANVAS_SIZE) * CELL_DEG
 
     with open(root / "channels.json", "w") as f:
         json.dump([{"index": i, "name": n, "product": p, "cadence": c}
@@ -76,43 +83,58 @@ def real_root(tmp_path_factory):
     rows = []
     for fire_id, name, state, county, origins in REAL_FIRES:
         n = len(origins)
+        is_a = fire_id.endswith("00001")
+        # Canvas: frames 0..n of the fire's perimeter plus one field per channel.
+        perimeter = np.stack(
+            [((arrival >= 0) & (arrival <= j)).astype(np.float32)
+             for j in range(n + 1)])
+        if is_a:
+            # FEDS pre-fire placeholder: 5 cells, not the real ignition
+            perimeter[0] = 0.0
+            perimeter[0, 61, 61:66] = 1.0
+        steps = np.arange(n, dtype=np.float32)
+        canvas = {"lat": lat, "lon": lon, "perimeter": perimeter}
+        for ch, values in (("frp", 3.0), ("n_detections", 2.0),
+                           ("new_fire_pixels", 1.0), ("v10", -2.0),
+                           ("u10", 4.0 + steps), ("hours_since_start", 12.0 * steps),
+                           ("wn_u10", 5.0 + steps), ("wn_v10", -1.0 - steps)):
+            canvas[ch] = np.full((n, CANVAS_SIZE, CANVAS_SIZE),
+                                 np.broadcast_to(np.asarray(values, np.float32),
+                                                 (n,))[:, None, None],
+                                 dtype=np.float32)
+        for ch, values in (("elev", 110.0 if is_a else 100.0),
+                           ("slope_mean", 6.0 if is_a else 5.0),
+                           ("fbfm_mode", 3.0)):
+            canvas[ch] = np.full((CANVAS_SIZE, CANVAS_SIZE), values,
+                                 dtype=np.float32)
+        with h5py.File(root / "canvas" / f"{fire_id}.nc", "w") as f:
+            for ch, values in canvas.items():
+                f.create_dataset(ch, data=values)
+
         X = np.zeros((n, WIN, WIN, len(REAL_CHANNELS)), dtype=np.float32)
         y = np.zeros((n, WIN, WIN), dtype=np.uint8)
         for j, (row0, col0) in enumerate(origins):
-            perim = (_window(arrival, row0, col0) >= 0) & \
-                    (_window(arrival, row0, col0) <= j)
-            label = (_window(arrival, row0, col0) >= 0) & \
-                    (_window(arrival, row0, col0) <= j + 1)
-            if fire_id.endswith("00001") and j == 0:
-                # FEDS pre-fire placeholder: 5 cells, not the real ignition
-                perim = np.zeros((WIN, WIN), dtype=bool)
-                perim[61 - row0, 61 - col0:66 - col0] = True
-            X[j, :, :, 0] = perim
-            y[j] = label
-            X[j, :, :, 1] = 3.0       # frp (satellite observation at input time)
-            X[j, :, :, 2] = 2.0
-            X[j, :, :, 3] = 1.0
-            X[j, :, :, 4] = 4.0 + j   # u10
-            X[j, :, :, 5] = -2.0      # v10
-            X[j, :, :, 6] = 12.0 * j  # hours_since_start
-            X[j, :, :, 7] = 100.0 + 10.0 * j   # elev (static in reality: varies
-                                               # here so the test can prove the
-                                               # dataset reads it from the start)
-            X[j, :, :, 8] = 5.0 + j
-            X[j, :, :, 9] = 3.0       # fbfm_mode (no norm stats)
-            X[j, :, :, 10] = 5.0 + j  # wn_u10
-            X[j, :, :, 11] = -1.0 - j  # wn_v10
+            for c, (ch, _product, _cadence) in enumerate(REAL_CHANNELS):
+                field = canvas[ch]
+                X[j, :, :, c] = _window(field[j] if field.ndim == 3 else field,
+                                        row0, col0)
+            y[j] = (_window(canvas["perimeter"][j + 1], row0, col0) > 0.5)
         np.savez(root / "samples" / f"{fire_id}.npz", X=X, y=y)
+
+        samples = []
         for j, (row0, col0) in enumerate(origins):
             t_in = datetime(2020, 8, 1) + timedelta(hours=12 * j)
-            rows.append({
-                "sample_index": len(rows), "fire_id": fire_id, "step": j,
+            samples.append({
+                "sample_index": len(rows) + j, "fire_id": fire_id, "step": j,
                 "t_input": t_in.strftime("%Y-%m-%d %H:%M:%S"),
                 "t_label": (t_in + timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S"),
                 "growth_px": 0 if j == 0 else 10, "category": "steady",
-                "row0": row0, "col0": col0, "lat0": 40.0 + row0 / 1000,
-                "lon0": -120.0 + col0 / 1000,
+                "row0": row0, "col0": col0,
+                "lat0": 40.0 + row0 * CELL_DEG, "lon0": -120.0 + col0 * CELL_DEG,
             })
+        rows.extend(samples)
+        (root / "status" / f"{fire_id}.json").write_text(
+            json.dumps({"samples": samples}, indent=2))
     pd.DataFrame(rows).to_csv(root / "samples.csv", index=False)
     pd.DataFrame([
         {"fire_id": fid, "name": name, "state": state, "county": county,
