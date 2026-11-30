@@ -44,7 +44,7 @@ val_chain_len: 12
 extra_chains: true
 
 batch_size: 8
-num_workers: 8
+num_workers: 4
 # bf16 autocast for the forward pass (fp32 master weights, fp32 loss). ~1.35x
 # faster per step on this model; set false if a run must be bit-comparable to
 # an fp32 one.
@@ -73,7 +73,7 @@ scheduled_sampling:
 
 model_channels: [16, 32, 64, 96, 160]
 # Per-worker byte budget for decoded per-fire samples (GB).
-cache_gb: 0.6
+cache_gb: 0.1
 seed: 42
 
 # TensorBoard observability (logs to <output-dir>/training/{train,val}):
