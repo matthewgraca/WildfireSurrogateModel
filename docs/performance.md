@@ -44,7 +44,7 @@ sawtooth is starvation. The cause is the format — each fire's samples are one
 **DEFLATE-compressed `npy` member** inside its npz, so *any* access to a fire
 costs a full inflate of that fire, and indexed chains re-inflate it once per
 chain that lands in another worker or after eviction. **Training streams fire by
-fire** (`finetune.dataset.StreamingChainDataset`): each fire goes to exactly one
+fire** (`wildfire.baseline.dataset.StreamingChainDataset`): each fire goes to exactly one
 worker, is decompressed once, and all of its chains for that epoch are cut from
 RAM.
 
@@ -97,16 +97,16 @@ building a 12-sample chain costs **153 ms** from the npz (`np.load`) versus
 **26 ms** from a memory-mapped raw array — 5.9x, and the npz figure is pure
 inflate (~270 MB/s of raw data per core).
 
-`scripts/prepare_real_cache.py` decompresses the product **once** into plain
+`wildfire.runners.prepare_real_cache` decompresses the product **once** into plain
 `.npy` sidecars that training memory-maps instead:
 
 ```bash
-python scripts/prepare_real_cache.py \
+python -m wildfire.runners.prepare_real_cache \
   --real-data /mnt/wildfire/real-data/v5_wildfires_2026-10-08 \
   --out /mnt/wildfire/real-data/v5_wildfires_2026-10-08-uncompressed \
   --splits train,val,test --workers 8
 # then:
-python scripts/train_real.py --output-dir <run> --data-cache <out>
+python -m wildfire.runners.train_baseline --output-dir <run> --data-cache <out>
 ```
 
 - **All 55 channels are kept**, so the mirror is a drop-in for the npz: the
@@ -130,7 +130,7 @@ python scripts/train_real.py --output-dir <run> --data-cache <out>
   Disk: ~149 GB for all three splits in fp32 (~102 GB train-only), or ~75 GB
   with `--dtype float16` (~1 m quantization on elevation-scale channels).
 - **Wiring:** the path goes into the run's `config.resolved.yaml`, so
-  `eval_real.py` reads the same mirror without being told again.
+  `eval_baseline` reads the same mirror without being told again.
 
 It is optional because the streaming loader already removes the *redundant*
 inflates (above); the mirror removes the remaining ones.

@@ -1,7 +1,7 @@
 # Monitoring and resuming
 
-Both apply to the real-data baseline (`scripts/train_real.py`); setup is in
-[the real-data baseline guide](real-baseline.md).
+Both apply to the real-data baseline (`wildfire.runners.train_baseline`); setup
+is in [the real-data baseline guide](baseline.md).
 
 ## Resuming a run
 
@@ -9,7 +9,7 @@ Both apply to the real-data baseline (`scripts/train_real.py`); setup is in
 # continue the same run: --resume with no value picks the lowest-val_loss
 # checkpoint in <output-dir>/checkpoints (files are written only on
 # improvement, so the best one is the most recent)
-python scripts/train_real.py --output-dir <same run dir> --resume \
+python -m wildfire.runners.train_baseline --output-dir <same run dir> --resume \
     --epochs 200 --early-stopping --patience 20
 ```
 

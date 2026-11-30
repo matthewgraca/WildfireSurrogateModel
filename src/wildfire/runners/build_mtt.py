@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""build_mtt_baseline - assemble (and optionally run) MTT baseline simulations
+for the v5 wildfire test fires.
+
+For every fire in the split: LANDFIRE landscape via LFPS aggregated to 375 m,
+ignition polygon from the first observed frame, fire-duration mean gridded wind,
+and an MTT inputs + command file whose ``MTT_SIM_TIME`` is 180 minutes per
+12-hour sample (6 burn hours per 24 wall hours). ``runmtt`` is executed only
+when ``--mtt-exe`` is given; otherwise the run directory is assembled so it can
+be run on the Windows host.
+
+Writes ``<out>/manifest.json`` (inventory + parameters + per-fire provenance,
+including the ``runmtt`` wall time of each simulation), ``sample_thresholds.csv``
+(one row per fire/sample with the arrival threshold and the sample's offsets into
+``arrival_datagrid.npz``), ``simulation_times.csv`` (per-fire simulation seconds,
+slowest first), and per-fire directories under ``<out>/fires/<fire_id>/``.
+
+Timing is the ``runmtt`` subprocess only: landscape ingest, aggregation,
+ignition and wind preparation are excluded.
+
+    python -m wildfire.runners.build_mtt --limit 1 --dry-run
+    python -m wildfire.runners.build_mtt --fire-id V5NRT_2026_2026_12818 \\
+        --email you@example.com
+"""
+
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import pandas as pd
+
+from wildfire.simulator import mtt as mb
+
+_REPO = Path(__file__).resolve().parents[3]
+_SURROGATE = _REPO.parent
+_DEFAULT_REAL_DATA = Path("/mnt/wildfire/real-data/v5_wildfires_2026-10-08")
+_DEFAULT_OUT = Path("/mnt/wildfire/surrogate-model/mtt-baseline/v5_wildfires_2026-10-08")
+_SPLIT_FILE = "split_frozen_2026-10-08_wildfires.json"
+_OK_STATUSES = ("ok", "assembled", "cached")
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        prog="build_mtt_baseline.py",
+        description="Assemble MTT baseline runs for the v5 wildfire product.")
+    p.add_argument("--real-data", default=str(_DEFAULT_REAL_DATA),
+                   help="v5 product root (fires.csv, samples.csv, samples/, "
+                        "channels.json, split file)")
+    p.add_argument("--out", default=str(_DEFAULT_OUT),
+                   help="output root (manifest, sample_thresholds.csv, fires/)")
+    p.add_argument("--split", default="test", choices=["train", "val", "test"],
+                   help="split key of the frozen split file")
+    p.add_argument("--fire-id", nargs="+", default=None,
+                   help="subset of fire ids (default: the whole split)")
+    p.add_argument("--limit", type=int, default=None,
+                   help="first N fire ids after sorting")
+    p.add_argument("--email", default=os.environ.get("LANDFIRE_EMAIL"),
+                   help="LFPS requester email (default: $LANDFIRE_EMAIL)")
+    p.add_argument("--landfire-version", default="auto",
+                   help="LANDFIRE release year, or 'auto' to pin each fire to "
+                        "fires.csv:landfire_fuels")
+    p.add_argument("--resolution", type=float, default=mb.RES_M,
+                   help="landscape/MTT cell size in metres (default 375)")
+    p.add_argument("--farsite-repo", default=str(_SURROGATE / "farsite-docker"),
+                   help="repo root holding tools/ingest_landscape.py")
+    p.add_argument("--tools-python", default=sys.executable,
+                   help="interpreter for the farsite tools (needs rasterio)")
+    p.add_argument("--mtt-exe", default=None,
+                   help="runmtt executable; omit to assemble runs only")
+    p.add_argument("--mtt-bin-dir", default=str(_REPO / "vendor" / "FireBehaviorModels" / "bin"),
+                   help="directory holding runmtt's DLL stack and share/")
+    p.add_argument("--force", action="store_true",
+                   help="ignore cached per-fire builds")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan per fire and touch nothing")
+    return p.parse_args(argv)
+
+
+def _write_manifest(out_root: Path, doc: dict) -> None:
+    tmp = out_root / "manifest.json.tmp"
+    tmp.write_text(json.dumps(doc, indent=2, default=mb.json_default) + "\n")
+    os.replace(tmp, out_root / "manifest.json")
+
+
+def _params(res_m: float) -> dict:
+    return {
+        "mtt": {
+            "resolution_m": res_m,
+            "sim_minutes_per_sample": mb.MINUTES_PER_STEP,
+            "burn_hours_per_day": mb.BURN_HOURS_PER_DAY,
+            "wall_hours_per_step": mb.WALL_HOURS_PER_STEP,
+            "spot_probability": mb.SPOT_PROBABILITY,
+            "spot_delay_min": mb.SPOT_DELAY,
+            "spotting_seed": "crc32(fire_id) & 0x7fffffff",
+            "foliar_moisture_pct": mb.FOLIAR_MOISTURE,
+            "crown_fire_method": "Finney",
+            "fuel_moisture_row": mb.FUEL_MOISTURE_ROW,
+            "travel_path_interval_m": mb.TRAVEL_PATH_INTERVAL,
+            "node_spread_lat": mb.NODE_SPREAD_LAT,
+            "node_spread_vert": mb.NODE_SPREAD_VERT,
+            "processors": mb.PROCESSORS,
+            "barriers": False,
+            "gridded_wind_files": True,
+            "wind_speed_units": "km/h @ 10 m",
+        },
+        "landscape": {
+            "source": "LANDFIRE Product Service (LFPS)",
+            "source_res_m": mb.SRC_RES_M,
+            "projection": "EPSG:5070",
+            "fuel_model": "fbfm40",
+            "version_mode": "per-fire fires.csv:landfire_fuels unless --landfire-version",
+            "aggregation": {
+                "categorical": "mode (most abundant 30 m category per cell)",
+                "continuous": "average",
+                "aspect": "circular mean of averaged sin/cos",
+                "ocean_cells": "cells with no LFPS source at all are filled as "
+                               "FBFM40 98 (NB8 water), elev 0, slope 0, "
+                               "aspect -1, canopy 0; mask in "
+                               "landscape_filled.tif",
+            },
+        },
+        "wind": {
+            "source": "wn_u10/wn_v10 (WindNinja) fire-duration vector mean",
+            "fallback": "u10/v10 (HRRR) when the wn channels are all-NaN",
+            "target": "ESRI ASCII grids on the landscape grid",
+        },
+        "ignition": {
+            "source": "sample 0 channel 0 > 0.5, polygonised",
+            "format": "ESRI shapefile polygon, WKT1 .prj",
+        },
+        "arrival_datagrid": {
+            "orientation": "row0=south (the product's)",
+            "unburned": mb.UNBURNED,
+            "outside_landscape": "NaN",
+            "threshold_minutes": f"{mb.MINUTES_PER_STEP}*(step+1)",
+        },
+    }
+
+
+def _load_manifest(out_root: Path) -> dict | None:
+    path = out_root / "manifest.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _timing_summary(man: dict) -> dict:
+    """Aggregate ``run.seconds`` over every simulated fire in the manifest."""
+    secs = [entry["run"]["seconds"] for entry in man["fires"].values()
+            if (entry.get("run") or {}).get("seconds") is not None]
+    if not secs:
+        return {"fires": 0, "total_seconds": 0.0}
+    return {
+        "fires": len(secs),
+        "total_seconds": round(sum(secs), 1),
+        "total_minutes": round(sum(secs) / 60.0, 1),
+        "mean_seconds": round(statistics.fmean(secs), 1),
+        "median_seconds": round(statistics.median(secs), 1),
+        "min_seconds": round(min(secs), 1),
+        "max_seconds": round(max(secs), 1),
+    }
+
+
+def _write_simulation_times(out_root: Path, man: dict) -> "pd.DataFrame":
+    rows = [{"fire_id": fire_id,
+             "status": entry["status"],
+             "seconds": entry["run"]["seconds"],
+             "sim_minutes": (entry.get("data") or {}).get("sim_minutes")}
+            for fire_id, entry in man["fires"].items()
+            if (entry.get("run") or {}).get("seconds") is not None]
+    columns = ["fire_id", "status", "seconds", "sim_minutes"]
+    table = pd.DataFrame(rows, columns=columns)
+    if len(table):
+        table = table.sort_values(["seconds", "fire_id"], ascending=[False, True])
+    table.to_csv(out_root / "simulation_times.csv", index=False)
+    return table
+
+
+def _print_timing(man: dict, table: "pd.DataFrame") -> None:
+    summary = man["timing"]
+    if not summary["fires"]:
+        print("\nsimulation time: none recorded (assembled only; pass --mtt-exe)")
+        return
+    print(f"\nsimulation time (runmtt only): {summary['fires']} fires, "
+          f"total {summary['total_seconds']:.1f}s "
+          f"({summary['total_minutes']:.1f} min)")
+    print(f"  mean {summary['mean_seconds']:.1f}s  "
+          f"median {summary['median_seconds']:.1f}s  "
+          f"min {summary['min_seconds']:.1f}s  "
+          f"max {summary['max_seconds']:.1f}s")
+    print("  per fire (slowest first):")
+    width = max(len(str(f)) for f in table["fire_id"])
+    for row in table.itertuples(index=False):
+        print(f"    {row.fire_id:<{width}}  {row.seconds:9.1f}s  "
+              f"sim={row.sim_minutes} min  {row.status}")
+
+
+def _write_thresholds(out_root: Path, man: dict, real_data: Path) -> None:
+    samples = pd.read_csv(real_data / "samples.csv")
+    frames = []
+    for fire_id, entry in sorted(man["fires"].items()):
+        if entry.get("status") not in _OK_STATUSES:
+            continue
+        data = entry.get("data")
+        if not data:
+            continue
+        rows = samples[samples["fire_id"].astype(str) == fire_id]
+        rows = rows.sort_values("step")
+        if len(rows) != data["n_samples"]:
+            continue
+        arrival = entry["run"]["arrival_tif"]
+        frames.append(pd.DataFrame({
+            "fire_id": fire_id,
+            "sample_index": rows["sample_index"].to_numpy(),
+            "step": rows["step"].to_numpy(),
+            "t_input": rows["t_input"].to_numpy(),
+            "t_label": rows["t_label"].to_numpy(),
+            "window_origin_row": rows["row0"].astype(int).to_numpy()
+            - data["union_row0"],
+            "window_origin_col": rows["col0"].astype(int).to_numpy()
+            - data["union_col0"],
+            "burn_minutes": mb.MINUTES_PER_STEP
+            * (rows["step"].astype(int).to_numpy() + 1),
+            "arrival_tif": arrival,
+        }))
+    columns = ["fire_id", "sample_index", "step", "t_input", "t_label",
+               "window_origin_row", "window_origin_col", "burn_minutes",
+               "arrival_tif"]
+    if frames:
+        out = pd.concat(frames, ignore_index=True)[columns]
+        out = out.sort_values(["fire_id", "step"])
+    else:
+        out = pd.DataFrame(columns=columns)
+    out.to_csv(out_root / "sample_thresholds.csv", index=False)
+
+
+def _dry_run(ids: list[str], samples: "pd.DataFrame", fires: "pd.DataFrame",
+             args) -> None:
+    """Print the per-fire plan (LFPS version, grid, burn minutes, bbox)."""
+    for fire_id in ids:
+        rows = samples[samples["fire_id"].astype(str) == fire_id]
+        rows = rows.sort_values("step")
+        grid = mb.union_grid(rows)
+        lg = mb.landscape_grid(grid, args.resolution)
+        requested, version = mb.lfps_version(fires.loc[fire_id],
+                                             args.landfire_version)
+        print(f"{fire_id}  LF{version} ({requested})  "
+              f"{lg.cols}x{lg.rows} @ {lg.res_m:g} m  "
+              f"sim={mb.MINUTES_PER_STEP * len(rows)} min  "
+              f"bbox={mb.bbox_4326(lg)}")
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    real_data = Path(args.real_data)
+    out_root = Path(args.out)
+    fires = pd.read_csv(real_data / "fires.csv").set_index("fire_id")
+    split_path = real_data / _SPLIT_FILE
+    split_ids = json.loads(split_path.read_text())[args.split]
+    ids = sorted(str(f) for f in split_ids)
+
+    if args.fire_id:
+        unknown = sorted(set(args.fire_id) - set(ids))
+        if unknown:
+            print(f"error: not in split {args.split}: {', '.join(unknown)}",
+                  file=sys.stderr)
+            return 2
+        ids = [f for f in ids if f in set(args.fire_id)]
+    if args.limit is not None:
+        ids = ids[:args.limit]
+    if not ids:
+        print("error: no fires selected", file=sys.stderr)
+        return 2
+
+    samples = pd.read_csv(real_data / "samples.csv",
+                          usecols=["fire_id", "step", "row0", "col0",
+                                   "lat0", "lon0"])
+    samples = samples[samples["fire_id"].astype(str).isin(ids)]
+
+    if args.dry_run:
+        try:
+            _dry_run(ids, samples, fires, args)
+        except mb.MttBuildError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    man = _load_manifest(out_root) or {}
+    man.setdefault("generated", None)
+    man["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    man["dataset"] = {"root": str(real_data), "split": args.split,
+                      "split_file": str(split_path),
+                      "n_fires": len(split_ids)}
+    man["params"] = _params(args.resolution)
+    man.setdefault("fires", {})
+
+    failed = 0
+    started = time.time()
+    for i, fire_id in enumerate(ids, 1):
+        try:
+            entry = mb.build_fire(
+                real_data=real_data, out_root=out_root, fire_id=fire_id,
+                fires_row=fires.loc[fire_id], split=args.split,
+                email=args.email, landfire_version=args.landfire_version,
+                farsite_repo=Path(args.farsite_repo),
+                tools_python=args.tools_python,
+                mtt_exe=Path(args.mtt_exe) if args.mtt_exe else None,
+                mtt_bin_dir=Path(args.mtt_bin_dir), force=args.force,
+                res_m=args.resolution)
+        except mb.MttBuildError as exc:
+            entry = {"status": "failed", "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - one fire must not stop the batch
+            entry = {"status": "failed",
+                     "error": f"{type(exc).__name__}: {exc}"}
+        man["fires"][fire_id] = entry
+        if entry["status"] == "failed":
+            failed += 1
+        data = entry.get("data") or {}
+        shape = (f"{data.get('union_cols')}x{data.get('union_rows')}"
+                 if data else "-")
+        sim = data.get("sim_minutes", "-")
+        seconds = (entry.get("run") or {}).get("seconds")
+        timed = f" mtt={seconds:.1f}s" if seconds is not None else ""
+        print(f"[{i}/{len(ids)}] {fire_id} {shape} sim={sim} min"
+              f" status={entry['status']}{timed}"
+              + (f"  error={entry['error']}" if entry.get("error") else ""))
+        man["timing"] = {"scope": "runmtt subprocess only", **_timing_summary(man)}
+        _write_manifest(out_root, man)
+
+    man["timing"] = {"scope": "runmtt subprocess only", **_timing_summary(man)}
+    _write_manifest(out_root, man)
+    _write_thresholds(out_root, man, real_data)
+    table = _write_simulation_times(out_root, man)
+
+    counts: dict[str, int] = {}
+    for entry in man["fires"].values():
+        counts[entry["status"]] = counts.get(entry["status"], 0) + 1
+    summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"\n{len(ids)} fires in {time.time() - started:.0f}s total: {summary}")
+    _print_timing(man, table)
+    print(f"\nmanifest:   {out_root / 'manifest.json'}")
+    print(f"thresholds: {out_root / 'sample_thresholds.csv'}")
+    if man["timing"]["fires"]:
+        print(f"mtt times:  {out_root / 'simulation_times.csv'}")
+    if failed:
+        print(f"error: {failed} fire(s) failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -5,10 +5,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from wildfire_simulator.dataloader import WildfireDataLoader, TrialFileLoader, TrialCollection
+from wildfire.surrogate.loader import WildfireDataLoader, TrialFileLoader, TrialCollection
 from pathlib import Path
 
-DATA_DIR = Path(__file__).parent / "data"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 # --- real-data (v5 wildfires) fixture --------------------------------------
 # A tiny synthetic root with the same layout as the real product: two fires, a
@@ -128,7 +128,7 @@ def real_root(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def real_store(real_root):
-    from finetune.dataset import RealDataStore
+    from wildfire.baseline.dataset import RealDataStore
 
     return RealDataStore(real_root, norm_stats=real_root / "norm_cache" / "stats.json")
 
@@ -137,10 +137,10 @@ def real_store(real_root):
 def dataloader():
     trials = TrialCollection(
         TrialFileLoader(),
-        trials_dir=str(DATA_DIR / "Trials"),
+        trials_dir=str(FIXTURES / "mtt" / "trials"),
     )
     return WildfireDataLoader(
         trials,
-        landscape_path=str(DATA_DIR / "palisades.tif"),
-        ignitions_dir=str(DATA_DIR / "Ignitions"),
+        landscape_path=str(FIXTURES / "landscape" / "palisades.tif"),
+        ignitions_dir=str(FIXTURES / "mtt" / "ignitions"),
     )
