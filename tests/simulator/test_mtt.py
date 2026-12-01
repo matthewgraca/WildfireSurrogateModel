@@ -253,6 +253,43 @@ def test_landscape_grid_names_the_point_that_will_not_project(monkeypatch):
     assert f"PROJ {mb.pyproj.proj_version_str}" in message
 
 
+def test_projection_retries_a_non_finite_result(capsys):
+    class Stub:
+        def __init__(self, value):
+            self.value = value
+
+        def transform(self, x, y):
+            return self.value
+
+    proj = object.__new__(mb.Projection)
+    proj._forward = Stub((float("inf"), float("inf")))
+    proj._forward_swap = False
+    proj._reverse, proj._reverse_swap = Stub((0.0, 0.0)), False
+    proj._probe_forward = lambda: (Stub((-841307.6, 2786392.2)), False)
+
+    before = mb.projection_retries()
+    assert proj.transform(-107.14, 47.63) == pytest.approx(
+        (-841307.6, 2786392.2))
+    assert mb.projection_retries() == before + 1
+    err = capsys.readouterr().err
+    assert "retrying with a fresh transformer" in err
+    assert "pyproj" in err and "PROJ" in err
+
+
+def test_projection_retries_once_and_then_gives_up():
+    class Stub:
+        def transform(self, x, y):
+            return float("inf"), float("inf")
+
+    proj = object.__new__(mb.Projection)
+    proj._forward, proj._forward_swap = Stub(), False
+    proj._probe_forward = lambda: (Stub(), False)
+    before = mb.projection_retries()
+    assert proj.transform(-107.14, 47.63) == (float("inf"), float("inf"))
+    # exactly one retry, and the inf still reaches landscape_grid's guard
+    assert mb.projection_retries() == before + 1
+
+
 def test_landscape_grid_snaps_a_clean_projection(monkeypatch):
     # Same loop with a well-behaved projection: snapping is unchanged.
     rows = _rows([(11, 9)])
@@ -670,7 +707,9 @@ def test_start_manifest_records_the_stack(tmp_path):
     # the whole point is that it reaches manifest.json
     build_mtt._write_manifest(tmp_path, man)
     back = json.loads((tmp_path / "manifest.json").read_text())
-    assert back["environment"] == env
+    for key in ("python", "platform", "pyproj", "proj", "rasterio", "gdal"):
+        assert back["environment"][key] == env[key]
+    assert back["environment"]["projection_retries"] >= 0
 
 
 def test_dry_run_prints_the_stack_and_the_plan(tmp_path, capsys):

@@ -265,8 +265,27 @@ class Projection:
         return None
 
     def transform(self, lon: float, lat: float) -> tuple[float, float]:
-        """(lon, lat) in WGS84 -> (x, y) in EPSG:5070."""
+        """(lon, lat) in WGS84 -> (x, y) in EPSG:5070.
+
+        A valid coordinate cannot be unprojectable, so a non-finite result is
+        a library glitch (pyproj 3.8.0 + PROJ 9.9.0 return inf intermittently
+        for CONUS points): retry once on a freshly probed transformer and keep
+        the count for the manifest instead of failing the fire.
+        """
         args = (lon, lat) if not self._forward_swap else (lat, lon)
+        x, y = self._forward.transform(*args)
+        if math.isfinite(x) and math.isfinite(y):
+            return float(x), float(y)
+        global _PROJECTION_RETRIES
+        _PROJECTION_RETRIES += 1
+        print(f"warning: EPSG:5070 projection of ({lon:.6f}, {lat:.6f}) came "
+              f"back ({x}, {y}); retrying with a fresh transformer "
+              f"(pyproj {pyproj.__version__}, PROJ {pyproj.proj_version_str})",
+              file=sys.stderr)
+        rebuilt = self._probe_forward()
+        if rebuilt is not None:
+            self._forward, self._forward_swap = rebuilt
+            args = (lon, lat) if not self._forward_swap else (lat, lon)
         x, y = self._forward.transform(*args)
         return float(x), float(y)
 
@@ -278,6 +297,12 @@ class Projection:
 
 
 _PROJECTION: Projection | None = None
+_PROJECTION_RETRIES = 0
+
+
+def projection_retries() -> int:
+    """Non-finite projections this process recovered from (see ``transform``)."""
+    return _PROJECTION_RETRIES
 
 
 def projection() -> Projection:

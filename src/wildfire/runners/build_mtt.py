@@ -89,6 +89,10 @@ def parse_args(argv=None):
 
 
 def _write_manifest(out_root: Path, doc: dict) -> None:
+    # Process-wide and only final at write time: how often a non-finite
+    # projection had to be retried (a misbehaving PROJ build does this).
+    doc.setdefault("environment", {})["projection_retries"] = \
+        mb.projection_retries()
     tmp = out_root / "manifest.json.tmp"
     tmp.write_text(json.dumps(doc, indent=2, default=mb.json_default) + "\n")
     os.replace(tmp, out_root / "manifest.json")
