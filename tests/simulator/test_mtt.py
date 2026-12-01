@@ -63,6 +63,15 @@ def test_chain_frame_uses_the_start_window():
     assert later.lat0 == pytest.approx(rows.loc[1, "lat0"])
 
 
+def test_union_grid_rejects_a_non_finite_origin():
+    # A NaN lat0 on the first sample used to slip past the consistency check
+    # (abs(nan - x) > tol is False) and only blew up in the projection.
+    rows = _rows([(11, 9), (12, 10)])
+    rows.loc[0, "lat0"] = np.nan
+    with pytest.raises(mb.MttBuildError, match="non-finite grid origin"):
+        mb.union_grid(rows)
+
+
 def test_window_transform_is_cell_centre_addressed():
     lat0, lon0 = 34.48271429540109, -98.69241984886516
     t = mb.window_transform({"lat0": lat0, "lon0": lon0})
@@ -216,6 +225,51 @@ def _write_stack(path, bands, size, res, origin=(0.0, None)):
             dst.write(arr, i)
             dst.set_band_description(i, mb.BAND_NAMES[i - 1])
     return path
+
+
+def test_landscape_grid_names_the_point_that_will_not_project(monkeypatch):
+    rows = _rows([(11, 9)])
+    grid = mb.union_grid(rows)
+
+    class FlakyProjection:
+        """A PROJ build that returns inf for one valid corner."""
+
+        calls = 0
+
+        def transform(self, lon, lat):
+            FlakyProjection.calls += 1
+            if FlakyProjection.calls == 2:
+                return float("inf"), float("inf")
+            return lon * 1e5, lat * 1e5
+
+    monkeypatch.setattr(mb, "projection", lambda: FlakyProjection())
+    with pytest.raises(mb.MttBuildError) as exc:
+        mb.landscape_grid(grid, 375.0)
+    message = str(exc.value)
+    assert "inf" in message
+    assert f"lat0={grid.lat0!r}" in message and "lon0=" in message
+    # the version context the old "stray PROJ_LIB?" guess lacked
+    assert f"pyproj {mb.pyproj.__version__}" in message
+    assert f"PROJ {mb.pyproj.proj_version_str}" in message
+
+
+def test_landscape_grid_snaps_a_clean_projection(monkeypatch):
+    # Same loop with a well-behaved projection: snapping is unchanged.
+    rows = _rows([(11, 9)])
+    grid = mb.union_grid(rows)
+
+    class ScaleProjection:
+        def transform(self, lon, lat):
+            return lon * 1e5, lat * 1e5
+
+    monkeypatch.setattr(mb, "projection", lambda: ScaleProjection())
+    lg = mb.landscape_grid(grid, 375.0)
+    assert lg.res_m == 375.0
+    assert (lg.cols, lg.rows) > (0, 0)
+    t = grid.transform
+    west = t.c - grid.res_deg
+    xmin, _ = ScaleProjection().transform(west, 0.0)
+    assert lg.xmin == pytest.approx(math.floor(xmin / 375.0) * 375.0)
 
 
 def test_aggregate_landscape_mode_average_and_aspect(tmp_path):
@@ -597,6 +651,49 @@ def test_missing_outputs_reads_a_windows_run_log(tmp_path):
         "Output data does not exist for C:\\run\\mtt_MIDFLAME.tif\n")
     assert mb.missing_outputs(log) == ["mtt_FLAMELENGTH.tif", "mtt_MIDFLAME.tif"]
     assert mb.missing_outputs(tmp_path / "absent.log") == []
+
+
+def test_start_manifest_records_the_stack(tmp_path):
+    import pyproj
+
+    man = build_mtt._start_manifest(
+        tmp_path, real_data=tmp_path, split="test",
+        split_path=tmp_path / "split.json", n_fires=3, res_m=375.0,
+        chains=True)
+    env = man["environment"]
+    assert env["pyproj"] == pyproj.__version__
+    assert env["proj"] == pyproj.proj_version_str
+    for key in ("python", "platform", "pyproj", "proj", "rasterio", "gdal"):
+        assert isinstance(env[key], str) and env[key], key
+    assert man["mode"] == "chains"
+    assert man["params"]["chains"]["stride_samples"] == 12
+    # the whole point is that it reaches manifest.json
+    build_mtt._write_manifest(tmp_path, man)
+    back = json.loads((tmp_path / "manifest.json").read_text())
+    assert back["environment"] == env
+
+
+def test_dry_run_prints_the_stack_and_the_plan(tmp_path, capsys):
+    real = tmp_path / "real"
+    real.mkdir()
+    pd.DataFrame({
+        "fire_id": ["A", "A"],
+        "step": [0, 1],
+        "row0": [11, 12],
+        "col0": [9, 10],
+        "lat0": [30.9174, 30.9174 + mb.CELL_DEG],
+        "lon0": [-89.33975, -89.33975 + mb.CELL_DEG],
+    }).to_csv(real / "samples.csv", index=False)
+    pd.DataFrame([{"fire_id": "A", "landfire_fuels": "LF2024"}]).to_csv(
+        real / "fires.csv", index=False)
+    (real / build_mtt._SPLIT_FILE).write_text(json.dumps({"test": ["A"]}))
+    rc = build_mtt.main(["--dry-run", "--real-data", str(real),
+                         "--out", str(tmp_path / "out")])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "stack: python" in out and "pyproj" in out and "PROJ" in out
+    assert "A  LF2024 (LF2024)" in out
+    assert f"sim={2 * mb.MINUTES_PER_STEP} min" in out
 
 
 def test_timing_summary_and_csv(tmp_path):

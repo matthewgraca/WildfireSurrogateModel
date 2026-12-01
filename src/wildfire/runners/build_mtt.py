@@ -26,12 +26,15 @@ ignition and wind preparation are excluded.
 import argparse
 import json
 import os
+import platform
 import statistics
 import sys
 import time
 from pathlib import Path
 
 import pandas as pd
+import pyproj
+import rasterio
 
 from wildfire.baseline.rollout import evaluation_windows
 from wildfire.simulator import mtt as mb
@@ -150,6 +153,24 @@ def _params(res_m: float, chains: bool = False) -> dict:
     return doc
 
 
+def _environment() -> dict:
+    """The library stack that produced the tree.
+
+    Recorded because a projection defect is invisible in the per-fire entries:
+    ``pyproj 3.8.0``/``PROJ 9.9.0`` returned non-finite EPSG:5070 coordinates
+    intermittently for valid CONUS points, which is not reproducible from a
+    baseline tree that only says "non-finite landscape bounds".
+    """
+    return {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "pyproj": pyproj.__version__,
+        "proj": pyproj.proj_version_str,
+        "rasterio": rasterio.__version__,
+        "gdal": rasterio.__gdal_version__,
+    }
+
+
 def _chain_windows(samples: "pd.DataFrame", fire_id: str) -> list[tuple[int, int]]:
     """The ``six_day`` windows of one fire: ``[(start, length), ...]``."""
     rows = samples[samples["fire_id"].astype(str) == fire_id].sort_values("step")
@@ -162,6 +183,21 @@ def _timed_entries(man: dict):
         yield fire_id, None, entry
         for start, chain in (entry.get("chains") or {}).items():
             yield fire_id, int(start), chain
+
+
+def _start_manifest(out_root: Path, *, real_data: Path, split: str,
+                   split_path: Path, n_fires: int, res_m: float,
+                   chains: bool) -> dict:
+    """The manifest header for this run, keeping any per-fire entries."""
+    man = _load_manifest(out_root) or {}
+    man["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    man["dataset"] = {"root": str(real_data), "split": split,
+                      "split_file": str(split_path), "n_fires": n_fires}
+    man["environment"] = _environment()
+    man["mode"] = "chains" if chains else "full_fire"
+    man["params"] = _params(res_m, chains)
+    man.setdefault("fires", {})
+    return man
 
 
 def _load_manifest(out_root: Path) -> dict | None:
@@ -322,6 +358,10 @@ def _write_chain_thresholds(out_root: Path, man: dict,
 def _dry_run(ids: list[str], samples: "pd.DataFrame", fires: "pd.DataFrame",
              args, chains: bool = False) -> None:
     """Print the per-fire plan (LFPS version, grid, burn minutes, bbox)."""
+    stack = _environment()
+    print(f"stack: python {stack['python']}  pyproj {stack['pyproj']}  "
+          f"PROJ {stack['proj']}  rasterio {stack['rasterio']}  "
+          f"GDAL {stack['gdal']}")
     for fire_id in ids:
         rows = samples[samples["fire_id"].astype(str) == fire_id]
         rows = rows.sort_values("step").reset_index(drop=True)
@@ -379,15 +419,9 @@ def main(argv=None) -> int:
         return 0
 
     out_root.mkdir(parents=True, exist_ok=True)
-    man = _load_manifest(out_root) or {}
-    man.setdefault("generated", None)
-    man["generated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    man["dataset"] = {"root": str(real_data), "split": args.split,
-                      "split_file": str(split_path),
-                      "n_fires": len(split_ids)}
-    man["mode"] = "chains" if args.chains else "full_fire"
-    man["params"] = _params(args.resolution, args.chains)
-    man.setdefault("fires", {})
+    man = _start_manifest(out_root, real_data=real_data, split=args.split,
+                          split_path=split_path, n_fires=len(split_ids),
+                          res_m=args.resolution, chains=args.chains)
 
     failed = 0
     started = time.time()

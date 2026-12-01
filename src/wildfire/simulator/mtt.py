@@ -365,6 +365,10 @@ def union_grid(rows: pd.DataFrame) -> Grid:
     first = rows.iloc[0]
     lat0 = float(first["lat0"]) + (r0 - int(first["row0"])) * CELL_DEG
     lon0 = float(first["lon0"]) + (c0 - int(first["col0"])) * CELL_DEG
+    if not (math.isfinite(lat0) and math.isfinite(lon0)):
+        raise MttBuildError(
+            f"non-finite grid origin lat0={lat0!r} lon0={lon0!r} from sample "
+            f"{int(first['step'])}: samples.csv cannot georeference this fire")
     for row in rows.itertuples():
         la = float(row.lat0) + (r0 - int(row.row0)) * CELL_DEG
         lo = float(row.lon0) + (c0 - int(row.col0)) * CELL_DEG
@@ -419,15 +423,18 @@ def landscape_grid(grid: Grid, res_m: float = RES_M,
     north = t.f + pad_cells * grid.res_deg
     east = t.c + (grid.cols + pad_cells) * grid.res_deg
     south = t.f - (grid.rows + pad_cells) * grid.res_deg
+    proj = projection()
     xs, ys = [], []
     for lon, lat in _densified_bbox(west, south, east, north):
-        x, y = projection().transform(lon, lat)
+        x, y = proj.transform(lon, lat)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise MttBuildError(_proj_failure_message(
+                f"EPSG:5070 projection of ({lon:.6f}, {lat:.6f}) is "
+                f"({x}, {y}) for the grid origin lat0={grid.lat0!r} "
+                f"lon0={grid.lon0!r}; a CONUS coordinate must never project to "
+                "a non-finite value, and some PROJ builds do so intermittently"))
         xs.append(x)
         ys.append(y)
-    if not all(math.isfinite(v) for v in (min(xs), max(xs), min(ys), max(ys))):
-        raise MttBuildError(
-            "non-finite EPSG:5070 landscape bounds - the WGS84 -> EPSG:5070 "
-            "projection returned inf (stray PROJ_LIB/PROJ_DATA?)")
     xmin = math.floor(min(xs) / res_m) * res_m
     xmax = math.ceil(max(xs) / res_m) * res_m
     ymin = math.floor(min(ys) / res_m) * res_m

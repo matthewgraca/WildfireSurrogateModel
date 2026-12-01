@@ -49,7 +49,8 @@ Output layout:
 
 ```text
 <out>/
-  manifest.json                 # one entry per fire: status, run timing, chains
+  manifest.json                 # per-fire entries + the tool stack (python,
+                                # pyproj, PROJ, rasterio, GDAL)
   sample_thresholds.csv         # whole-fire per-sample burn thresholds
   chain_sample_thresholds.csv   # per-chain-sample thresholds (--chains)
   simulation_times.csv          # run timings, one row per run
