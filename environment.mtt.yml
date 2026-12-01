@@ -1,0 +1,49 @@
+# Minimal Windows environment for the MTT simulation pipeline:
+#
+#   python -m wildfire.runners.build_mtt ...       landscape, ignition, wind, runmtt
+#
+# plus the LFPS ingest that build_mtt shells out to (farsite-docker's
+# tools/ingest_landscape.py, run with --tools-python, which defaults to this
+# interpreter).
+#
+# Deliberately absent from the full environment.yml:
+#   * windninja    - the learned baseline's stage_windninja is the only user,
+#                    and conda-forge publishes linux-64 builds only. MTT takes
+#                    its wind from the product's own wn_u10/wn_v10 channels.
+#   * pytorch, timm, tensorboard
+#                  - training only (see the note at the bottom for scoring).
+#   * matplotlib-base, pillow
+#                  - eval_mtt figures only (see the note at the bottom).
+#   * rioxarray, pyyaml, pyshp, herbie-data, cfgrib, eccodes, timezonefinder
+#                  - not imported by this code path.
+#   * pytest       - tests only.
+#
+# python=3.14 matches pyproject's requires-python floor; every compiled package
+# below has win-64 builds for it. Versions are otherwise unpinned, like the
+# full environment.yml (environment.lock.yml is the Linux resolution).
+name: wildfire_mtt
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.14
+  - pip
+  # wildfire.simulator.mtt
+  - numpy
+  - pandas
+  - scipy            # ndimage nearest-fill of the wind grid
+  - rasterio         # LFPS read, 375 m stack read/write/crop
+  - geopandas        # ignition shapefile (pyogrio is its default engine)
+  - shapely
+  - pyproj           # EPSG:4326 <-> EPSG:5070, PROJ data probe
+  # wildfire.baseline.rollout, imported for evaluation_windows (--chains)
+  - h5py
+  # LFPS ingest tool (--tools-python)
+  - requests
+  - tqdm
+  - tzdata           # zoneinfo has no system database on Windows
+
+# To score on Windows too (python -m wildfire.runners.eval_mtt), add:
+#   - pytorch          # wildfire.baseline.dataset subclasses torch.utils.data.Dataset
+#   - matplotlib-base  # per-fire figures
+#   - pillow
