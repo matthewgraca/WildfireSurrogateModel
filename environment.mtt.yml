@@ -35,8 +35,12 @@ dependencies:
   - rasterio         # LFPS read, 375 m stack read/write/crop
   - geopandas        # ignition shapefile (pyogrio is its default engine)
   - shapely
-  - pyproj           # EPSG:4326 <-> EPSG:5070, PROJ data probe
-  # wildfire.baseline.rollout, imported for evaluation_windows (--chains)
+  # pyproj 3.8 / PROJ 9.9 return (inf, inf) for some valid CONUS points
+  # (e.g. V5_2020_2020_88411 at 47.63N/-107.13W) while nearby points project
+  # fine; 9.7.1/3.7.2 is the pair this repo's tests and baseline runs use and
+  # projects every test fire. Build 3 of pyproj 3.7.2 needs proj <9.8.
+  - proj=9.7.1
+  - pyproj=3.7.2
   - h5py
   # LFPS ingest tool (--tools-python)
   - requests
