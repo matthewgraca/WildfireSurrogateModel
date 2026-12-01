@@ -91,6 +91,108 @@ def mtt_root(real_root, tmp_path):
     return root
 
 
+CHAIN_FIRE = "V5_2020_2020_00001"
+CHAIN_START, CHAIN_LEN = 0, 4
+
+
+@pytest.fixture()
+def chain_root(real_root, tmp_path):
+    """A chain-mode baseline: fire A also has one six_day chain at start 0.
+
+    The chain's arrival field is the fixture's growth *on the chain's own
+    135x135 frame* -- fire A's first window, rows 10:145 / cols 20:155 -- so a
+    chain rollout must reproduce the truth without any union-grid slicing.
+    """
+    bands = _band_grid()
+    minutes = np.where(bands >= 0, bands * BAND_DEG, -1.0).astype(np.float32)
+    samples = pd.read_csv(real_root / "samples.csv")
+    fires = pd.read_csv(real_root / "fires.csv")
+    root = tmp_path / "chain-baseline"
+    (root / "fires").mkdir(parents=True)
+    rows, manifest_fires = [], {}
+    for fire_id in fires["fire_id"]:
+        steps = samples[samples["fire_id"] == fire_id].sort_values("step")
+        row0 = int(steps["row0"].min())
+        col0 = int(steps["col0"].min())
+        n_rows = int(steps["row0"].max()) - row0 + WIN
+        n_cols = int(steps["col0"].max()) - col0 + WIN
+        first = steps.iloc[0]
+        lat0 = float(first["lat0"]) + (row0 - int(first["row0"])) * mb.CELL_DEG
+        lon0 = float(first["lon0"]) + (col0 - int(first["col0"])) * mb.CELL_DEG
+        fire_dir = root / "fires" / fire_id
+        fire_dir.mkdir()
+        np.savez_compressed(fire_dir / "arrival_datagrid.npz",
+                            arrival=minutes[row0:row0 + n_rows,
+                                            col0:col0 + n_cols],
+                            lat0=lat0, lon0=lon0, res_deg=mb.CELL_DEG,
+                            orientation="row0=south")
+        for row in steps.itertuples():
+            rows.append({
+                "fire_id": fire_id, "sample_index": 0, "step": int(row.step),
+                "t_input": row.t_input, "t_label": row.t_label,
+                "window_origin_row": int(row.row0) - row0,
+                "window_origin_col": int(row.col0) - col0,
+                "burn_minutes": mb.MINUTES_PER_STEP * (int(row.step) + 1),
+                "arrival_tif": f"E:\\out\\fires\\{fire_id}\\"
+                               "mtt_MTT_ArrivalTime.tif",
+            })
+        manifest_fires[fire_id] = {
+            "status": "ok",
+            "data": {"n_samples": len(steps), "union_rows": n_rows,
+                     "union_cols": n_cols,
+                     "sim_minutes": mb.MINUTES_PER_STEP * len(steps)},
+            "landscape": {"filled_fraction": 0.0},
+            "run": {"seconds": 1.5},
+            "edge_burn_cells": 0,
+            "arrival_datagrid": {"path": "E:\\out\\arrival_datagrid.npz"},
+        }
+    # fire A's chain at start 0: its own frame, its own burn clock
+    chain_rows = []
+    chain_tif = (f"E:\\out\\fires\\{CHAIN_FIRE}\\chains\\000\\"
+                 "mtt_MTT_ArrivalTime.tif")
+    chain_dir = (root / "fires" / CHAIN_FIRE / "chains"
+                 / f"{CHAIN_START:03d}")
+    chain_dir.mkdir(parents=True)
+    np.savez_compressed(chain_dir / "arrival_datagrid.npz",
+                        arrival=minutes[10:10 + WIN, 20:20 + WIN],
+                        lat0=40.03, lon0=-119.94, res_deg=mb.CELL_DEG,
+                        orientation="row0=south")
+    for k in range(CHAIN_LEN):
+        chain_rows.append({
+            "fire_id": CHAIN_FIRE, "chain_start": CHAIN_START,
+            "chain_len": CHAIN_LEN, "sample_index": k,
+            "step": CHAIN_START + k, "step_in_chain": k,
+            "t_input": "2020-08-01 00:00:00", "t_label": "2020-08-01 12:00:00",
+            "burn_minutes": mb.MINUTES_PER_STEP * (k + 1),
+            "window_origin_row": 0, "window_origin_col": 0,
+            "arrival_tif": chain_tif,
+        })
+    manifest_fires[CHAIN_FIRE]["chains"] = {str(CHAIN_START): {
+        "status": "cached",
+        "data": {"n_samples": CHAIN_LEN, "union_rows": WIN,
+                 "union_cols": WIN,
+                 "sim_minutes": mb.MINUTES_PER_STEP * CHAIN_LEN,
+                 "chain_start": CHAIN_START, "chain_len": CHAIN_LEN},
+        "landscape": {"filled_fraction": 0.0},
+        "run": {"seconds": 3.5, "arrival_tif": chain_tif},
+        "edge_burn_cells": 0,
+        "arrival_datagrid": {"path": chain_tif},
+    }}
+    pd.DataFrame(rows).to_csv(root / "sample_thresholds.csv", index=False)
+    pd.DataFrame(chain_rows).to_csv(root / "chain_sample_thresholds.csv",
+                                    index=False)
+    with open(root / "manifest.json", "w") as f:
+        json.dump({"generated": "2026-11-16T00:00:00", "mode": "chains",
+                   "params": {"mtt": {"sim_minutes_per_sample": 180}},
+                   "fires": manifest_fires}, f)
+    return root
+
+
+@pytest.fixture()
+def chain_base(chain_root):
+    return me.read_baseline(chain_root)
+
+
 @pytest.fixture()
 def mtt_base(mtt_root):
     return me.read_baseline(mtt_root)
@@ -106,6 +208,8 @@ def store(real_root):
 
 
 def test_read_baseline_requires_the_tree_layout(mtt_base):
+    assert mtt_base.chain_mode is False          # no "mode" in the manifest
+    assert mtt_base.chain_thresholds.empty
     assert mtt_base.fire_ids() == ["V5_2020_2020_00001", "V5_2020_2020_00002"]
     assert mtt_base.simulated() == mtt_base.fire_ids()
     # the manifest's Windows path is provenance; the file comes from the layout
@@ -276,3 +380,93 @@ def test_figures_paint_nonburnable_fuels_black(mtt_base, store, tmp_path):
         return int((img.max(axis=2) < 10).sum())
 
     assert black_px(plain) < black_px(marked)
+
+
+
+def test_chain_baseline_reads_the_chain_tree(chain_base):
+    assert chain_base.chain_mode is True
+    assert chain_base.simulated() == chain_base.fire_ids()
+    assert chain_base.chain_starts(CHAIN_FIRE) == [CHAIN_START]
+    assert chain_base.chain_starts("V5_2020_2020_00002") == []
+    assert chain_base.chain_entry(CHAIN_FIRE, CHAIN_START)["status"] == "cached"
+    assert chain_base.chain_entry(CHAIN_FIRE, 12) == {}
+    assert chain_base.chain_arrival(CHAIN_FIRE, CHAIN_START).shape == (WIN, WIN)
+
+
+def test_chain_rollout_uses_the_chain_frame(chain_base, store):
+    from wildfire.metrics import real as rm
+
+    rollout = me.build_rollout(store, chain_base, CHAIN_FIRE,
+                               start=CHAIN_START, length=CHAIN_LEN)
+    assert rollout.start_step == CHAIN_START
+    assert rollout.n_steps == CHAIN_LEN
+    assert rollout.meta["chain_start"] == CHAIN_START
+    assert rollout.meta["chain_len"] == CHAIN_LEN
+    assert rollout.meta["burn_minutes"] == [180.0, 360.0, 540.0, 720.0]
+    assert rollout.meta["sim_minutes"] == mb.MINUTES_PER_STEP * CHAIN_LEN
+    assert rollout.meta["mtt_seconds"] == 3.5          # the chain's own run
+    for pred, truth in zip(rollout.pred, rollout.truth):
+        np.testing.assert_array_equal(pred, truth)
+    metrics = rm.compute_metrics(rollout, ("final_iou", "avg_step_iou"))
+    assert metrics["final_iou"] == pytest.approx(1.0)
+    assert metrics["avg_step_iou"] == pytest.approx(1.0)
+    # the field is already the chain's frame: no union-grid origin slice
+    window = chain_base.chain_arrival(CHAIN_FIRE, CHAIN_START)
+    bands = _band_grid()[10:10 + WIN, 20:20 + WIN]
+    np.testing.assert_array_equal(
+        window, np.where(bands >= 0, bands * BAND_DEG, -1.0))
+    burned = window >= 0
+    np.testing.assert_allclose(
+        rollout.pred_arrival_hours[burned],
+        window[burned] / me.BURN_MINUTES_PER_WALL_HOUR, rtol=0, atol=1e-5)
+    assert np.isnan(rollout.pred_arrival_hours[~burned]).all()
+
+
+def test_full_life_and_figures_keep_the_whole_fire_run(chain_base, store):
+    # figures call with no start, full_life with the fire's first step and no
+    # length: both read the whole-fire field on the global burn clock.
+    figure = me.build_rollout(store, chain_base, CHAIN_FIRE)
+    full_life = me.build_rollout(store, chain_base, CHAIN_FIRE, start=1,
+                                 length=None)
+    assert figure.meta["chain_start"] is None
+    assert figure.meta["chain_len"] is None
+    assert full_life.meta["chain_start"] is None
+    assert figure.meta["sim_minutes"] == 4 * mb.MINUTES_PER_STEP
+    assert figure.meta["mtt_seconds"] == 1.5
+    assert full_life.meta["burn_minutes"] == [360.0, 540.0, 720.0]
+    for a, b in zip(figure.pred, full_life.pred):
+        np.testing.assert_array_equal(a, b)
+    arrival = np.load(chain_base.root / "fires" / CHAIN_FIRE /
+                      "arrival_datagrid.npz")["arrival"]
+    field = arrival[1:1 + WIN, 1:1 + WIN]
+    finite = np.isfinite(figure.pred_arrival_hours)
+    np.testing.assert_allclose(
+        figure.pred_arrival_hours[finite],
+        field[finite] / me.BURN_MINUTES_PER_WALL_HOUR, rtol=0, atol=1e-5)
+
+
+def test_missing_chain_is_an_error(chain_base, store):
+    # fire A has 4 samples, so start=1 is a legal chain; the baseline has none
+    with pytest.raises(me.MttBaselineError, match="no simulated chain"):
+        me.build_rollout(store, chain_base, CHAIN_FIRE, start=1, length=3)
+
+
+def test_chain_arrival_rejects_a_flipped_orientation(chain_root):
+    path = (chain_root / "fires" / CHAIN_FIRE / "chains" / "000"
+            / "arrival_datagrid.npz")
+    with np.load(path) as z:
+        payload = {k: z[k] for k in z.files}
+    payload["orientation"] = np.array("row0=north")
+    np.savez_compressed(path, **payload)
+    with pytest.raises(me.MttBaselineError, match="orientation"):
+        me.read_baseline(chain_root).chain_arrival(CHAIN_FIRE, CHAIN_START)
+
+
+def test_missing_chain_threshold_row_is_an_error(chain_root, store):
+    table = pd.read_csv(chain_root / "chain_sample_thresholds.csv")
+    table = table[table["step_in_chain"] != CHAIN_LEN - 1]
+    table.to_csv(chain_root / "chain_sample_thresholds.csv", index=False)
+    base = me.read_baseline(chain_root)
+    with pytest.raises(me.MttBaselineError, match="chain threshold"):
+        me.build_rollout(store, base, CHAIN_FIRE, start=CHAIN_START,
+                         length=CHAIN_LEN)

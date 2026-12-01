@@ -29,14 +29,33 @@ executable defaults to the Windows vendor drop at
 `vendor/FireBehaviorModels/bin` (`--mtt-bin-dir` overrides), and the sibling
 `farsite-docker` checkout is the default `--farsite-repo`.
 
+`--chains` adds one simulation per `six_day` chain (starts 0, 12, 24, …, length
+`min(12, samples left)`, skipped below 4 steps) instead of scoring a single
+fire-duration field against independent windows:
+
+* the chain's ignition is its start sample's observed perimeter;
+* its wind is the mean over the chain's own steps, placed in the start sample's
+  135×135 frame (later windows are shifted into it, clipped at the frame edge);
+* its landscape is the start window's bounding box cropped from the fire-level
+  375 m raster (the LFPS ingest happens once per fire);
+* `MTT_SIM_TIME` is 180 × chain length, so sample `k` of the chain is scored at
+  180·(k+1) minutes.
+
+The whole-fire run is always kept alongside the chains: `full_life` and the
+figures read it. A chain that cannot be built (empty ignition, uncovered
+landscape) is recorded as failed and the fire's other windows still run.
+
 Output layout:
 
 ```text
 <out>/
-  manifest.json          # one entry per fire: status, run timing, data summary
-  sample_thresholds.csv  # per-sample burn thresholds, from the manifest
-  simulation_times.csv   # run timings
-  fires/<fire_id>/       # MTT inputs and outputs for one fire
+  manifest.json                 # one entry per fire: status, run timing, chains
+  sample_thresholds.csv         # whole-fire per-sample burn thresholds
+  chain_sample_thresholds.csv   # per-chain-sample thresholds (--chains)
+  simulation_times.csv          # run timings, one row per run
+  fires/<fire_id>/              # MTT inputs and outputs for the whole fire
+    chains.json                 # the fire entry incl. every chain (--chains)
+    chains/<start>/             # one six_day chain: same files as the fire
 ```
 
 ## Evaluate against the real data
@@ -46,9 +65,17 @@ fire's arrival field to the real labels, and writes metrics plus the same
 per-fire figures the learned baseline produces. It shares the chains, the window
 cuts and the aggregation with `eval_baseline` (`wildfire.baseline.evaluation`),
 so `--eval-protocol six_day` (independent six-day windows, the default) and
-`full_life` (one chain per fire) mean here exactly what they mean there; the
-arrival thresholds are looked up per chain start, so either protocol slices the
-same simulated field.
+`full_life` (one chain per fire) mean here exactly what they mean there.
+
+Which simulated field each protocol reads depends on the baseline:
+
+| baseline | `six_day` | `full_life`, figures |
+|---|---|---|
+| built with `--chains` | the chain's own arrival field at that window's start, burn clock reset to the chain start | the whole-fire run |
+| default (full fire) | the whole-fire field sliced at each window's origin | the whole-fire run |
+
+In chain mode a window whose chain failed is reported under
+`metrics.json:skipped_windows` and the fire keeps its other windows.
 
 ```bash
 python -m wildfire.runners.eval_mtt \

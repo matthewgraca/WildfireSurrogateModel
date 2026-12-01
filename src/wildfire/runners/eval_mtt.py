@@ -56,7 +56,7 @@ _DEFAULT_METRICS = ",".join(rm.DEFAULT_METRICS)
 # state, and the remaining indices follow the product's channel order.
 _CHANNELS = ("perimeter", "elev", "fbfm_mode", "wn_u10", "wn_v10")
 _META_KEYS = ("sim_minutes", "mtt_seconds", "filled_fraction", "edge_burn_cells",
-              "nonburnable_cells")
+              "nonburnable_cells", "chain_start", "chain_len")
 
 
 def _metric_names(spec):
@@ -152,12 +152,23 @@ def main(argv=None):
     print(f"scoring {len(fire_ids)} fires")
 
     # --- metrics ----------------------------------------------------------
+    skipped_windows = {}
+
     def score_fire(fire_id):
         """The protocol's window rollouts for one fire, in start order."""
-        return [(start, mtt_eval.build_rollout(store, base, fire_id,
-                                               start=start, length=length))
-                for start, length in chain_cuts(store, fire_id,
-                                                args.eval_protocol)]
+        scored = []
+        for start, length in chain_cuts(store, fire_id, args.eval_protocol):
+            try:
+                scored.append((start, mtt_eval.build_rollout(
+                    store, base, fire_id, start=start, length=length)))
+            except mtt_eval.MttBaselineError as exc:
+                # A chain with no simulation (or an unusable one) costs only
+                # that window; the fire's other windows still score.
+                if not base.chain_mode:
+                    raise
+                skipped_windows[f"{fire_id}@{int(start)}"] = (
+                    f"{type(exc).__name__}: {exc}")
+        return scored
 
     window_rollouts, windows_by_fire, window_entries = {}, {}, []
     per_window, per_fire, summary, summary_per_fire = {}, {}, {}, {}
@@ -196,6 +207,10 @@ def main(argv=None):
         print(f"skipped {len(skipped)} fires: "
               f"{', '.join(f'{k} ({v})' for k, v in list(skipped.items())[:3])}"
               f"{' ...' if len(skipped) > 3 else ''}")
+    if skipped_windows:
+        print(f"skipped {len(skipped_windows)} windows: "
+              f"{', '.join(list(skipped_windows)[:3])}"
+              f"{' ...' if len(skipped_windows) > 3 else ''}")
 
     # --- figures ----------------------------------------------------------
     drawn = []
@@ -253,6 +268,7 @@ def main(argv=None):
         "metrics": metric_names,
         "mtt_params": params.get("mtt"),
         "eval_protocol": args.eval_protocol,
+        "baseline_mode": "chains" if base.chain_mode else "full_fire",
         "n_fires": len(per_fire),
         "n_windows": len(per_window),
         "summary": summary,
@@ -260,6 +276,7 @@ def main(argv=None):
         "per_fire": per_fire,
         "per_window": per_window if args.eval_protocol == SIX_DAY else {},
         "skipped": skipped,
+        "skipped_windows": skipped_windows,
         "visualized": drawn,
         "per_fire_extra": per_fire_extra,
         "figures": written,

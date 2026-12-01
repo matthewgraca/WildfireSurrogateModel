@@ -1,5 +1,6 @@
 """Unit tests for the MTT baseline builder (pure, offline, no network)."""
 
+import json
 import math
 import os
 import sys
@@ -47,6 +48,19 @@ def test_union_grid_rejects_inconsistent_origins():
     rows.loc[1, "lat0"] += 0.01
     with pytest.raises(mb.MttBuildError):
         mb.union_grid(rows)
+
+
+def test_chain_frame_uses_the_start_window():
+    rows = _rows([(10, 20), (70, 20)])
+    first = mb.chain_frame(rows, 0)
+    assert (first.row0, first.col0) == (10, 20)
+    assert (first.rows, first.cols) == (mb.WIN, mb.WIN)
+    assert first.lat0 == pytest.approx(rows.loc[0, "lat0"])
+    assert first.lon0 == pytest.approx(rows.loc[0, "lon0"])
+    assert first.res_deg == mb.CELL_DEG
+    later = mb.chain_frame(rows, 1)
+    assert (later.row0, later.col0) == (70, 20)   # the chain's later start
+    assert later.lat0 == pytest.approx(rows.loc[1, "lat0"])
 
 
 def test_window_transform_is_cell_centre_addressed():
@@ -335,6 +349,41 @@ def test_aggregate_flags_uncovered_cells(tmp_path):
         mb.aggregate_landscape(src, lg, tmp_path / "out.tif")
 
 
+def test_crop_landscape_reads_the_aligned_window(tmp_path):
+    # 4x4 cells at 375 m, north edge at 1500 m; the crop is rows 2:4, cols 0:2.
+    size = 4
+    per_row = np.broadcast_to(np.arange(size, dtype=np.int32)[:, None],
+                              (size, size))
+    src = _write_stack(
+        tmp_path / "src.tif",
+        [per_row, np.full((size, size), 10), np.full((size, size), 180),
+         np.full((size, size), 121), np.full((size, size), 40),
+         np.full((size, size), 120), np.full((size, size), 20),
+         np.full((size, size), 100)],
+        size=size, res=375.0)
+    lg = _lg_at_origin(cols=2, rows=2)
+    out = tmp_path / "crop.tif"
+    info = mb.crop_landscape(src, lg, out)
+    with rasterio.open(out) as dst:
+        assert dst.count == 8
+        assert tuple(dst.descriptions) == mb.BAND_NAMES
+        assert dst.crs.to_epsg() == mb.EPSG_LANDSCAPE
+        assert dst.transform == lg.transform
+        np.testing.assert_array_equal(dst.read(1), per_row[2:4, 0:2])
+        assert dst.read(2).tolist() == [[10, 10], [10, 10]]
+    assert info == {"filled_cells": 0, "filled_fraction": 0.0,
+                    "partial_nodata_cells": 0}
+
+
+def test_crop_landscape_rejects_a_window_outside_the_source(tmp_path):
+    src = _write_stack(tmp_path / "src.tif",
+                       [np.full((4, 4), 100)] * 8, size=4, res=375.0)
+    lg = mb.LandscapeGrid(xmin=750.0, ymin=0.0, xmax=3750.0, ymax=750.0,
+                          cols=8, rows=2, res_m=375.0)
+    with pytest.raises(mb.LandscapeCoverageError):
+        mb.crop_landscape(src, lg, tmp_path / "crop.tif")
+
+
 def test_ignition_geometry_uses_cell_edges_and_keeps_holes():
     X0 = np.zeros((mb.WIN, mb.WIN, 55), np.float32)
     X0[10:13, 20:23, 0] = 1.0           # 3x3 block
@@ -415,6 +464,27 @@ def test_wind_speed_floor_avoids_zero():
     wind = mb.wind_field(X, rows, grid, mb.landscape_grid(grid, 375.0),
                          _names())
     assert wind.speed.min() == 1
+
+
+def test_accumulate_window_handles_negative_and_clipped_offsets():
+    Xk = np.zeros((mb.WIN, mb.WIN, 55), np.float32)
+    Xk[:, :, 38] = np.arange(mb.WIN, dtype=np.float32)[:, None]   # u = row
+    Xk[:, :, 39] = 1.0                                            # v = 1
+    sum_u = np.zeros((mb.WIN, mb.WIN), np.float64)
+    sum_v = np.zeros_like(sum_u)
+    count = np.zeros((mb.WIN, mb.WIN), np.int32)
+    mb._accumulate_window(sum_u, sum_v, count, Xk, dr=-10, dc=5,
+                          ix_u=38, ix_v=39)
+    # the window drifts 10 rows south of the frame: Xk rows 10:135 land on
+    # frame rows 0:125, nothing wraps onto the frame's top rows.
+    assert count.sum() == 125 * 130
+    assert np.all(count[0:125, 5:135] == 1)
+    assert np.all(count[125:] == 0) and np.all(count[:, :5] == 0)
+    expected = np.broadcast_to(np.arange(10, mb.WIN, dtype=np.float64)[:, None],
+                               (125, 130))
+    np.testing.assert_allclose(sum_u[0:125, 5:135], expected)
+    assert np.all(sum_v[0:125, 5:135] == 1.0)
+    assert np.all(sum_u[125:] == 0) and np.all(sum_u[:, :5] == 0)
 
 
 def test_write_wind_asc_format_and_roundtrip(tmp_path):
@@ -549,9 +619,35 @@ def test_timing_summary_and_csv(tmp_path):
     assert list(table["fire_id"]) == ["B", "A"]          # slowest first
     assert list(table["seconds"]) == [10.0, 2.5]
     assert list(table["sim_minutes"]) == [7920, 360]
+    assert list(table["chain_start"].isna()) == [True, True]
     back = pd.read_csv(tmp_path / "simulation_times.csv")
-    assert list(back.columns) == ["fire_id", "status", "seconds", "sim_minutes"]
+    assert list(back.columns) == ["fire_id", "chain_start", "status", "seconds",
+                                  "sim_minutes"]
     assert cli._timing_summary({"fires": {}})["fires"] == 0
+
+
+def test_timing_summary_covers_every_chain_run(tmp_path):
+    cli = build_mtt
+    man = {"fires": {
+        "A": {"status": "ok", "run": {"seconds": 20.0},
+              "data": {"sim_minutes": 7920},
+              "chains": {
+                  "0": {"status": "ok", "run": {"seconds": 5.0},
+                        "data": {"sim_minutes": 2160}},
+                  "12": {"status": "failed", "error": "x"},
+              }},
+        "B": {"status": "assembled", "run": {"seconds": None},
+              "data": {"sim_minutes": 180}},
+    }}
+    summary = cli._timing_summary(man)
+    assert summary["fires"] == 2                  # the fire run + one chain run
+    assert summary["total_seconds"] == pytest.approx(25.0)
+    table = cli._write_simulation_times(tmp_path, man)
+    assert list(table["fire_id"]) == ["A", "A"]
+    assert list(table["seconds"]) == [20.0, 5.0]  # slowest first
+    assert list(table["sim_minutes"]) == [7920, 2160]
+    assert table["chain_start"].isna().tolist() == [True, False]
+    assert int(table["chain_start"].dropna().iloc[0]) == 0
 
 
 def test_sample_thresholds_csv(tmp_path):
@@ -581,3 +677,115 @@ def test_sample_thresholds_csv(tmp_path):
     assert list(table["window_origin_row"]) == [0, 1, 1]
     assert list(table["window_origin_col"]) == [0, 1, 3]
     assert set(table["arrival_tif"]) == {"/out/A/mtt_MTT_ArrivalTime.tif"}
+    assert not (out / "chain_sample_thresholds.csv").exists()
+
+
+def test_chain_thresholds_are_chain_relative(tmp_path):
+    real_data = tmp_path / "real"
+    real_data.mkdir()
+    pd.DataFrame({
+        "fire_id": ["A"] * 16,
+        "sample_index": list(range(100, 116)),
+        "step": list(range(16)),
+        "t_input": ["2020-01-01 00:00"] * 16,
+        "t_label": ["2020-01-01 12:00"] * 16,
+        "row0": [11 + s for s in range(16)],
+        "col0": [9 + s for s in range(16)],
+    }).to_csv(real_data / "samples.csv", index=False)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def chain(start, length, tif, simulated=True):
+        return {"status": "assembled" if simulated else "assembled",
+                "data": {"chain_start": start, "chain_len": length},
+                "run": {"arrival_tif": tif},
+                "arrival_datagrid": ({"path": tif} if simulated else None)}
+
+    man = {"mode": "chains", "fires": {"A": {
+        "status": "assembled",
+        "data": {"n_samples": 16, "union_row0": 11, "union_col0": 9},
+        "run": {"arrival_tif": "/out/A/mtt_MTT_ArrivalTime.tif"},
+        "arrival_datagrid": {"path": "/out/A/arrival_datagrid.npz"},
+        "chains": {
+            "0": chain(0, 12, "/out/A/chains/000/mtt_MTT_ArrivalTime.tif"),
+            "12": chain(12, 4, "/out/A/chains/012/mtt_MTT_ArrivalTime.tif"),
+            "8": chain(8, 4, "/out/A/chains/008/x.tif", simulated=False),
+        },
+    }}}
+    build_mtt._write_thresholds(out, man, real_data)
+    table = pd.read_csv(out / "chain_sample_thresholds.csv")
+    assert list(table.columns) == [
+        "fire_id", "chain_start", "chain_len", "sample_index", "step",
+        "step_in_chain", "t_input", "t_label", "burn_minutes",
+        "window_origin_row", "window_origin_col", "arrival_tif"]
+    assert sorted(set(table["chain_start"])) == [0, 12]   # 8 has no field
+    first = table[table["chain_start"] == 0]
+    assert list(first["burn_minutes"]) == [180 * k for k in range(1, 13)]
+    assert list(first["step"]) == list(range(12))
+    assert list(first["step_in_chain"]) == list(range(12))
+    assert list(first["chain_len"]) == [12] * 12
+    assert list(first["window_origin_row"]) == [0] * 12
+    assert list(first["window_origin_col"]) == [0] * 12
+    assert set(first["arrival_tif"]) == {
+        "/out/A/chains/000/mtt_MTT_ArrivalTime.tif"}
+    second = table[table["chain_start"] == 12]
+    assert list(second["burn_minutes"]) == [180, 360, 540, 720]
+    assert list(second["step"]) == [12, 13, 14, 15]
+    assert list(second["step_in_chain"]) == [0, 1, 2, 3]
+    assert set(second["arrival_tif"]) == {
+        "/out/A/chains/012/mtt_MTT_ArrivalTime.tif"}
+
+
+def test_build_chains_assembles_one_run_per_window(real_root, tmp_path,
+                                                  monkeypatch):
+    fire_id = "V5_2020_2020_00001"
+    _X, _y, samples = mb.load_fire(real_root, fire_id)
+    fire_lg = mb.landscape_grid(mb.union_grid(samples), mb.RES_M)
+    size = int(math.ceil(max(fire_lg.xmax - fire_lg.xmin,
+                             fire_lg.ymax - fire_lg.ymin) / mb.SRC_RES_M)) + 2
+    stack = _write_stack(
+        tmp_path / "lfps.tif",
+        [np.full((size, size), 100), np.full((size, size), 10),
+         np.full((size, size), 180), np.full((size, size), 121),
+         np.full((size, size), 40), np.full((size, size), 120),
+         np.full((size, size), 20), np.full((size, size), 100)],
+        size=size, res=float(mb.SRC_RES_M), origin=(fire_lg.xmin, fire_lg.ymax))
+    monkeypatch.setattr(mb, "fetch_landscape", lambda *a, **k: stack)
+
+    out = tmp_path / "out"
+    fires = pd.read_csv(real_root / "fires.csv").set_index("fire_id")
+    entry = mb.build_chains(
+        real_data=real_root, out_root=out, fire_id=fire_id,
+        fires_row=fires.loc[fire_id], split="train", email=None,
+        landfire_version=None, farsite_repo=tmp_path,
+        tools_python=sys.executable, mtt_exe=None, mtt_bin_dir=tmp_path,
+        windows=[(0, 4)])
+
+    assert entry["mode"] == "chains"
+    assert entry["status"] == "assembled"            # the whole-fire run is kept
+    chain = entry["chains"]["0"]
+    assert chain["status"] == "assembled"
+    assert chain["data"]["chain_start"] == 0
+    assert chain["data"]["chain_len"] == 4
+    assert chain["data"]["sim_minutes"] == 720
+    assert entry["chain_summary"] == {"assembled": 1}
+    assert entry["landfire"]["bbox"]                     # recorded on the fire
+
+    fire_dir = out / "fires" / fire_id
+    case_dir = fire_dir / "chains" / "000"
+    assert "MTT_SIM_TIME: 720" in (case_dir / "mtt_inputs.txt").read_text()
+    frame = mb.chain_frame(samples, 0)
+    chain_lg = mb.landscape_grid(frame, mb.RES_M)
+    with rasterio.open(case_dir / "landscape_375m.tif") as src:
+        assert (src.height, src.width) == (chain_lg.rows, chain_lg.cols)
+        assert src.transform == chain_lg.transform
+        assert tuple(src.descriptions) == mb.BAND_NAMES
+    with rasterio.open(case_dir / "landscape_filled.tif") as src:
+        assert src.transform == chain_lg.transform
+    # both cache markers exist; build.json stays the whole-fire one
+    assert (fire_dir / "build.json").exists()
+    assert (fire_dir / "chains.json").exists()
+    whole = json.loads((fire_dir / "build.json").read_text())
+    assert "chain" not in whole["fingerprint"]
+    chained = json.loads((case_dir / "build.json").read_text())
+    assert chained["fingerprint"]["chain"] == {"start": 0, "length": 4}

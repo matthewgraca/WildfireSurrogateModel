@@ -33,6 +33,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from wildfire.baseline.rollout import evaluation_windows
 from wildfire.simulator import mtt as mb
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -73,6 +74,10 @@ def parse_args(argv=None):
                    help="runmtt executable; omit to assemble runs only")
     p.add_argument("--mtt-bin-dir", default=str(_REPO / "vendor" / "FireBehaviorModels" / "bin"),
                    help="directory holding runmtt's DLL stack and share/")
+    p.add_argument("--chains", action="store_true",
+                   help="also simulate each six_day chain (starts 0, 12, 24, "
+                        "...); the whole-fire run is kept for full_life and "
+                        "figures")
     p.add_argument("--force", action="store_true",
                    help="ignore cached per-fire builds")
     p.add_argument("--dry-run", action="store_true",
@@ -86,8 +91,8 @@ def _write_manifest(out_root: Path, doc: dict) -> None:
     os.replace(tmp, out_root / "manifest.json")
 
 
-def _params(res_m: float) -> dict:
-    return {
+def _params(res_m: float, chains: bool = False) -> dict:
+    doc = {
         "mtt": {
             "resolution_m": res_m,
             "sim_minutes_per_sample": mb.MINUTES_PER_STEP,
@@ -139,6 +144,24 @@ def _params(res_m: float) -> dict:
             "threshold_minutes": f"{mb.MINUTES_PER_STEP}*(step+1)",
         },
     }
+    if chains:
+        doc["chains"] = {"scheme": "evaluation_windows", "stride_samples": 12,
+                         "chain_len_samples": 12, "min_steps": 4}
+    return doc
+
+
+def _chain_windows(samples: "pd.DataFrame", fire_id: str) -> list[tuple[int, int]]:
+    """The ``six_day`` windows of one fire: ``[(start, length), ...]``."""
+    rows = samples[samples["fire_id"].astype(str) == fire_id].sort_values("step")
+    return [(c.start, c.length) for c in evaluation_windows(len(rows), fire_id)]
+
+
+def _timed_entries(man: dict):
+    """``(fire_id, chain_start, entry)``: the fire run, then its chains."""
+    for fire_id, entry in man["fires"].items():
+        yield fire_id, None, entry
+        for start, chain in (entry.get("chains") or {}).items():
+            yield fire_id, int(start), chain
 
 
 def _load_manifest(out_root: Path) -> dict | None:
@@ -152,8 +175,8 @@ def _load_manifest(out_root: Path) -> dict | None:
 
 
 def _timing_summary(man: dict) -> dict:
-    """Aggregate ``run.seconds`` over every simulated fire in the manifest."""
-    secs = [entry["run"]["seconds"] for entry in man["fires"].values()
+    """Aggregate ``run.seconds`` over every simulated case in the manifest."""
+    secs = [entry["run"]["seconds"] for _f, _s, entry in _timed_entries(man)
             if (entry.get("run") or {}).get("seconds") is not None]
     if not secs:
         return {"fires": 0, "total_seconds": 0.0}
@@ -170,15 +193,18 @@ def _timing_summary(man: dict) -> dict:
 
 def _write_simulation_times(out_root: Path, man: dict) -> "pd.DataFrame":
     rows = [{"fire_id": fire_id,
+             "chain_start": chain_start,
              "status": entry["status"],
              "seconds": entry["run"]["seconds"],
              "sim_minutes": (entry.get("data") or {}).get("sim_minutes")}
-            for fire_id, entry in man["fires"].items()
+            for fire_id, chain_start, entry in _timed_entries(man)
             if (entry.get("run") or {}).get("seconds") is not None]
-    columns = ["fire_id", "status", "seconds", "sim_minutes"]
+    columns = ["fire_id", "chain_start", "status", "seconds", "sim_minutes"]
     table = pd.DataFrame(rows, columns=columns)
     if len(table):
-        table = table.sort_values(["seconds", "fire_id"], ascending=[False, True])
+        table = table.sort_values(["seconds", "fire_id", "chain_start"],
+                                  ascending=[False, True, True],
+                                  na_position="last")
     table.to_csv(out_root / "simulation_times.csv", index=False)
     return table
 
@@ -195,10 +221,12 @@ def _print_timing(man: dict, table: "pd.DataFrame") -> None:
           f"median {summary['median_seconds']:.1f}s  "
           f"min {summary['min_seconds']:.1f}s  "
           f"max {summary['max_seconds']:.1f}s")
-    print("  per fire (slowest first):")
+    print("  per run (slowest first):")
     width = max(len(str(f)) for f in table["fire_id"])
     for row in table.itertuples(index=False):
-        print(f"    {row.fire_id:<{width}}  {row.seconds:9.1f}s  "
+        where = "        " if pd.isna(row.chain_start) \
+            else f" chain={int(row.chain_start)}"
+        print(f"    {row.fire_id:<{width}}{where}  {row.seconds:9.1f}s  "
               f"sim={row.sim_minutes} min  {row.status}")
 
 
@@ -239,14 +267,64 @@ def _write_thresholds(out_root: Path, man: dict, real_data: Path) -> None:
     else:
         out = pd.DataFrame(columns=columns)
     out.to_csv(out_root / "sample_thresholds.csv", index=False)
+    if man.get("mode") == "chains":
+        _write_chain_thresholds(out_root, man, samples)
+
+
+def _write_chain_thresholds(out_root: Path, man: dict,
+                            samples: "pd.DataFrame") -> None:
+    """One row per chain sample: the chain's own frame and burn clock.
+
+    A chain is simulated from its start sample's window, so its arrival field
+    already *is* the 135x135 frame: every window origin is (0, 0) and sample
+    ``k`` of the chain is scored at ``180*(k+1)`` minutes.
+    """
+    frames = []
+    for fire_id, entry in sorted(man["fires"].items()):
+        rows = samples[samples["fire_id"].astype(str) == fire_id]
+        rows = rows.sort_values("step")
+        for start_key, chain in sorted((entry.get("chains") or {}).items()):
+            data = chain.get("data") or {}
+            length = data.get("chain_len")
+            if not chain.get("arrival_datagrid") or length is None:
+                continue
+            start = int(start_key)
+            doc = rows[rows["step"].astype(int)
+                       .between(start, start + int(length) - 1)]
+            if len(doc) != int(length):
+                continue
+            step = doc["step"].astype(int).to_numpy()
+            frames.append(pd.DataFrame({
+                "fire_id": fire_id,
+                "chain_start": start,
+                "chain_len": int(length),
+                "sample_index": doc["sample_index"].to_numpy(),
+                "step": step,
+                "step_in_chain": step - start,
+                "t_input": doc["t_input"].to_numpy(),
+                "t_label": doc["t_label"].to_numpy(),
+                "burn_minutes": mb.MINUTES_PER_STEP * (step - start + 1),
+                "window_origin_row": 0,
+                "window_origin_col": 0,
+                "arrival_tif": chain["run"]["arrival_tif"],
+            }))
+    columns = ["fire_id", "chain_start", "chain_len", "sample_index", "step",
+               "step_in_chain", "t_input", "t_label", "burn_minutes",
+               "window_origin_row", "window_origin_col", "arrival_tif"]
+    if frames:
+        out = pd.concat(frames, ignore_index=True)[columns]
+        out = out.sort_values(["fire_id", "chain_start", "step_in_chain"])
+    else:
+        out = pd.DataFrame(columns=columns)
+    out.to_csv(out_root / "chain_sample_thresholds.csv", index=False)
 
 
 def _dry_run(ids: list[str], samples: "pd.DataFrame", fires: "pd.DataFrame",
-             args) -> None:
+             args, chains: bool = False) -> None:
     """Print the per-fire plan (LFPS version, grid, burn minutes, bbox)."""
     for fire_id in ids:
         rows = samples[samples["fire_id"].astype(str) == fire_id]
-        rows = rows.sort_values("step")
+        rows = rows.sort_values("step").reset_index(drop=True)
         grid = mb.union_grid(rows)
         lg = mb.landscape_grid(grid, args.resolution)
         requested, version = mb.lfps_version(fires.loc[fire_id],
@@ -255,6 +333,14 @@ def _dry_run(ids: list[str], samples: "pd.DataFrame", fires: "pd.DataFrame",
               f"{lg.cols}x{lg.rows} @ {lg.res_m:g} m  "
               f"sim={mb.MINUTES_PER_STEP * len(rows)} min  "
               f"bbox={mb.bbox_4326(lg)}")
+        if not chains:
+            continue
+        for start, length in _chain_windows(rows, fire_id):
+            clg = mb.landscape_grid(mb.chain_frame(rows, start),
+                                    args.resolution)
+            print(f"  chain start={start} len={length} "
+                  f"sim={mb.MINUTES_PER_STEP * length} min "
+                  f"landscape={clg.cols}x{clg.rows}")
 
 
 def main(argv=None) -> int:
@@ -286,7 +372,7 @@ def main(argv=None) -> int:
 
     if args.dry_run:
         try:
-            _dry_run(ids, samples, fires, args)
+            _dry_run(ids, samples, fires, args, chains=args.chains)
         except mb.MttBuildError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -299,22 +385,28 @@ def main(argv=None) -> int:
     man["dataset"] = {"root": str(real_data), "split": args.split,
                       "split_file": str(split_path),
                       "n_fires": len(split_ids)}
-    man["params"] = _params(args.resolution)
+    man["mode"] = "chains" if args.chains else "full_fire"
+    man["params"] = _params(args.resolution, args.chains)
     man.setdefault("fires", {})
 
     failed = 0
     started = time.time()
     for i, fire_id in enumerate(ids, 1):
+        common = dict(
+            real_data=real_data, out_root=out_root, fire_id=fire_id,
+            fires_row=fires.loc[fire_id], split=args.split,
+            email=args.email, landfire_version=args.landfire_version,
+            farsite_repo=Path(args.farsite_repo),
+            tools_python=args.tools_python,
+            mtt_exe=Path(args.mtt_exe) if args.mtt_exe else None,
+            mtt_bin_dir=Path(args.mtt_bin_dir), force=args.force,
+            res_m=args.resolution)
         try:
-            entry = mb.build_fire(
-                real_data=real_data, out_root=out_root, fire_id=fire_id,
-                fires_row=fires.loc[fire_id], split=args.split,
-                email=args.email, landfire_version=args.landfire_version,
-                farsite_repo=Path(args.farsite_repo),
-                tools_python=args.tools_python,
-                mtt_exe=Path(args.mtt_exe) if args.mtt_exe else None,
-                mtt_bin_dir=Path(args.mtt_bin_dir), force=args.force,
-                res_m=args.resolution)
+            if args.chains:
+                entry = mb.build_chains(
+                    **common, windows=_chain_windows(samples, fire_id))
+            else:
+                entry = mb.build_fire(**common)
         except mb.MttBuildError as exc:
             entry = {"status": "failed", "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - one fire must not stop the batch
@@ -345,9 +437,20 @@ def main(argv=None) -> int:
         counts[entry["status"]] = counts.get(entry["status"], 0) + 1
     summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
     print(f"\n{len(ids)} fires in {time.time() - started:.0f}s total: {summary}")
+    if args.chains:
+        chain_counts: dict[str, int] = {}
+        for _fire_id, _start, chain in _timed_entries(man):
+            if _start is None:
+                continue
+            status = chain["status"]
+            chain_counts[status] = chain_counts.get(status, 0) + 1
+        runs = ", ".join(f"{k}={v}" for k, v in sorted(chain_counts.items()))
+        print(f"chains: {runs or 'none'}")
     _print_timing(man, table)
     print(f"\nmanifest:   {out_root / 'manifest.json'}")
     print(f"thresholds: {out_root / 'sample_thresholds.csv'}")
+    if args.chains:
+        print(f"chain thresholds: {out_root / 'chain_sample_thresholds.csv'}")
     if man["timing"]["fires"]:
         print(f"mtt times:  {out_root / 'simulation_times.csv'}")
     if failed:

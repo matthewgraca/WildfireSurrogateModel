@@ -11,6 +11,12 @@ Burn time is compressed to 6 h per 24 h of wall clock, so a fire spanning
 ``n`` 12-hour samples gets ``MTT_SIM_TIME = 180*n`` minutes: sample ``k``'s
 label is the arrival field at ``180*(k+1)`` minutes.
 
+The baseline's headline protocol is ``six_day``: independent 12-sample windows.
+:func:`build_chains` adds one MTT run per window - ignited by that window's
+observed perimeter, forced by the mean wind of its own steps, on a landscape
+cropped from the fire-level 375 m raster - and keeps the whole-fire run for
+``full_life`` and the figures.
+
 MTT itself is a Windows DLL driven by ``runmtt.exe``. This module always
 assembles a run directory; it only executes the binary when a path is given
 (``mtt_exe``). Everything the downstream comparison needs is written per fire:
@@ -45,7 +51,7 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # The inherited PROJ_LIB/PROJ_DATA is deliberately NOT touched here. A conda
 # pyproj on Windows finds proj.db only through its env's activated PROJ_DATA;
@@ -130,6 +136,7 @@ from rasterio.enums import Resampling
 from rasterio.features import rasterize, shapes as polygonize
 from rasterio.transform import Affine, from_origin
 from rasterio.warp import reproject
+from rasterio.windows import Window
 from scipy import ndimage
 from shapely.geometry import MultiPolygon, Polygon, box, shape
 from shapely.ops import unary_union
@@ -366,6 +373,18 @@ def union_grid(rows: pd.DataFrame) -> Grid:
                 f"sample windows disagree on the fire grid: lat {la} vs {lat0}, "
                 f"lon {lo} vs {lon0} (samples.csv stores 5 decimals)")
     return Grid(row0=r0, col0=c0, rows=n_rows, cols=n_cols, lat0=lat0, lon0=lon0)
+
+
+def chain_frame(rows: pd.DataFrame, start: int) -> Grid:
+    """One sample's 135x135 window as a stand-alone product-grid frame.
+
+    A ``six_day`` chain is simulated from its start sample's window, so that
+    window *is* the whole grid and every later sample is shifted into it.
+    """
+    row = rows.iloc[int(start)]
+    return Grid(row0=int(row["row0"]), col0=int(row["col0"]),
+                rows=WIN, cols=WIN,
+                lat0=float(row["lat0"]), lon0=float(row["lon0"]))
 
 
 def window_transform(row) -> Affine:
@@ -612,6 +631,71 @@ def aggregate_landscape(src30: Path, lg: LandscapeGrid, dst: Path,
             "partial_nodata_cells": partial}
 
 
+def crop_landscape(src: Path, lg: LandscapeGrid, dst: Path,
+                   mask_src: Path | None = None,
+                   mask_dst: Path | None = None) -> dict[str, Any]:
+    """Crop the whole-fire 375 m landscape stack to a chain's grid.
+
+    Both grids snap to the same global 375 m lattice and every chain window
+    lies inside the fire's union window, so the chain landscape is an
+    integer-offset subset of the fire-level raster. Re-aggregating per chain
+    would re-read the whole 30 m LFPS raster band by band; this does not.
+
+    Returns the same keys as :func:`aggregate_landscape`.
+    """
+    src = Path(src)
+    with rasterio.open(src) as src_ds:
+        descs = tuple(src_ds.descriptions)
+        if descs != BAND_NAMES:
+            raise MttBuildError(
+                f"unexpected landscape band order {descs}; expected {BAND_NAMES}")
+        if src_ds.crs is None or src_ds.crs.to_epsg() != EPSG_LANDSCAPE:
+            raise MttBuildError(
+                f"landscape CRS {src_ds.crs} is not EPSG:{EPSG_LANDSCAPE}")
+        fx = (lg.xmin - src_ds.bounds.left) / lg.res_m
+        fy = (src_ds.bounds.top - lg.ymax) / lg.res_m
+        col0, row0 = int(round(fx)), int(round(fy))
+        if abs(fx - col0) > 1e-6 or abs(fy - row0) > 1e-6:
+            raise LandscapeCoverageError(
+                f"chain landscape ({lg.xmin:.1f}, {lg.ymax:.1f}) is off the "
+                f"{src.name} {lg.res_m:g} m lattice by ({fx:.6f}, {fy:.6f}) cells")
+        if (col0 < 0 or row0 < 0 or col0 + lg.cols > src_ds.width
+                or row0 + lg.rows > src_ds.height):
+            raise LandscapeCoverageError(
+                f"chain landscape {lg.cols}x{lg.rows} at cell ({row0}, {col0}) "
+                f"falls outside {src.name} "
+                f"({src_ds.height}x{src_ds.width})")
+        window = Window(col0, row0, lg.cols, lg.rows)
+        data = src_ds.read(window=window)
+
+    profile = {
+        "driver": "GTiff", "height": lg.rows, "width": lg.cols, "count": 8,
+        "dtype": "int32", "crs": lg.crs, "transform": lg.transform,
+        "nodata": NODATA, "compress": "deflate",
+    }
+    with rasterio.open(dst, "w", **profile) as sink:
+        sink.write(data)
+        for i, name in enumerate(BAND_NAMES, 1):
+            sink.set_band_description(i, name)
+
+    filled, fraction = 0, 0.0
+    if mask_src is not None and mask_dst is not None:
+        with rasterio.open(mask_src) as mask_ds:
+            blank = mask_ds.read(1, window=window).astype("uint8")
+        mask_profile = {
+            "driver": "GTiff", "height": lg.rows, "width": lg.cols, "count": 1,
+            "dtype": "uint8", "crs": lg.crs, "transform": lg.transform,
+            "compress": "deflate",
+        }
+        with rasterio.open(mask_dst, "w", **mask_profile) as sink:
+            sink.write(blank, 1)
+            sink.set_band_description(1, "filled_ocean")
+        filled = int(blank.sum())
+        fraction = float(blank.mean())
+    return {"filled_cells": filled, "filled_fraction": fraction,
+            "partial_nodata_cells": int((data == NODATA).any(axis=0).sum())}
+
+
 # ---------------------------------------------------------------------------
 # ignition
 # ---------------------------------------------------------------------------
@@ -723,6 +807,25 @@ def _nearest_fill(a: np.ndarray, what: str) -> np.ndarray:
     return filled
 
 
+def _accumulate_window(sum_u: np.ndarray, sum_v: np.ndarray, count: np.ndarray,
+                       Xk: np.ndarray, dr: int, dc: int,
+                       ix_u: int, ix_v: int) -> None:
+    """Add one sample window's wind into the grid, clipped to the frame.
+
+    A chain frame is the *start* sample's window, so a later sample whose
+    window drifted north/west gives negative offsets: the overlap is clipped
+    instead of wrapping.
+    """
+    r0, c0 = max(0, dr), max(0, dc)
+    r1 = min(sum_u.shape[0], dr + WIN)
+    c1 = min(sum_u.shape[1], dc + WIN)
+    if r0 >= r1 or c0 >= c1:
+        return
+    sum_u[r0:r1, c0:c1] += Xk[r0 - dr:r1 - dr, c0 - dc:c1 - dc, ix_u]
+    sum_v[r0:r1, c0:c1] += Xk[r0 - dr:r1 - dr, c0 - dc:c1 - dc, ix_v]
+    count[r0:r1, c0:c1] += 1
+
+
 def wind_field(X: np.ndarray, rows: pd.DataFrame, grid: Grid,
                lg: LandscapeGrid, channel_index: dict[str, int]) -> WindResult:
     """Fire-duration mean wind on the landscape grid, in km/h @ 10 m."""
@@ -738,9 +841,7 @@ def wind_field(X: np.ndarray, rows: pd.DataFrame, grid: Grid,
     count = np.zeros((grid.rows, grid.cols), np.int32)
     for k in range(len(rows)):
         dr, dc = window_origin(grid, rows.iloc[k])
-        u[dr:dr + WIN, dc:dc + WIN] += X[k, :, :, ix_u]
-        v[dr:dr + WIN, dc:dc + WIN] += X[k, :, :, ix_v]
-        count[dr:dr + WIN, dc:dc + WIN] += 1
+        _accumulate_window(u, v, count, X[k], dr, dc, ix_u, ix_v)
     u = np.where(count > 0, u / np.maximum(count, 1), np.nan)
     v = np.where(count > 0, v / np.maximum(count, 1), np.nan)
 
@@ -977,8 +1078,8 @@ def channel_index(real_data: Path) -> dict[str, int]:
 
 def _fingerprint(*, fire_id: str, split: str, res_m: float, version: str,
                  grid: Grid, n_samples: int, sim_minutes: int,
-                 seed: int) -> dict[str, Any]:
-    return {
+                 seed: int, chain: dict[str, int] | None = None) -> dict[str, Any]:
+    doc = {
         "resolution": float(res_m),
         "landscape_policy": LANDSCAPE_POLICY,
         "landfire_version": version,
@@ -999,6 +1100,11 @@ def _fingerprint(*, fire_id: str, split: str, res_m: float, version: str,
                 "processors": PROCESSORS},
         "fire_id": fire_id,
     }
+    # Only chain cases carry it, so existing whole-fire build.json files stay
+    # valid (their fingerprints have no "chain" key).
+    if chain is not None:
+        doc["chain"] = dict(chain)
+    return doc
 
 
 def _cached(fire_dir: Path, fingerprint: dict[str, Any]) -> dict[str, Any] | None:
@@ -1017,30 +1123,30 @@ def _cached(fire_dir: Path, fingerprint: dict[str, Any]) -> dict[str, Any] | Non
     return entry
 
 
-def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
-               split: str, email: str | None, landfire_version: str | None,
-               farsite_repo: Path, tools_python: str,
-               mtt_exe: Path | None, mtt_bin_dir: Path,
-               force: bool = False, res_m: float = RES_M) -> dict[str, Any]:
-    """Assemble (and optionally run) the MTT baseline for one fire."""
+def _assemble_case(*, case_dir: Path, real_data: Path, fire_id: str,
+                   split: str, X: np.ndarray, rows: pd.DataFrame, frame: Grid,
+                   version: str, requested: str, landfire_bbox: str,
+                   landscape: Callable[[LandscapeGrid, Path, Path],
+                                       dict[str, Any]],
+                   mtt_exe: Path | None, mtt_bin_dir: Path, seed: int,
+                   chain: dict[str, int] | None = None,
+                   force: bool = False, res_m: float = RES_M) -> dict[str, Any]:
+    """Assemble (and optionally run) one MTT case: a fire or one chain.
 
-    real_data = Path(real_data)
-    fire_dir = Path(out_root) / "fires" / fire_id
-    fire_dir.mkdir(parents=True, exist_ok=True)
+    ``landscape(lg, dst, mask_dst)`` supplies the 375 m stack for ``frame``:
+    the whole-fire case aggregates the LFPS raster, a chain case crops the
+    fire-level one. Everything after the landscape is identical.
+    """
+    case_dir = Path(case_dir)
+    case_dir.mkdir(parents=True, exist_ok=True)
 
-    X, _y, samples = load_fire(real_data, fire_id)
-    grid = union_grid(samples)
-    lg = landscape_grid(grid, res_m)
-    n_samples = len(samples)
+    n_samples = len(rows)
     sim_minutes = MINUTES_PER_STEP * n_samples
-    seed = zlib.crc32(fire_id.encode()) & 0x7FFFFFFF
-    requested, version = lfps_version(fires_row, landfire_version)
-
     fingerprint = _fingerprint(fire_id=fire_id, split=split, res_m=res_m,
-                               version=version, grid=grid, n_samples=n_samples,
-                               sim_minutes=sim_minutes, seed=seed)
+                               version=version, grid=frame, n_samples=n_samples,
+                               sim_minutes=sim_minutes, seed=seed, chain=chain)
     if not force:
-        cached = _cached(fire_dir, fingerprint)
+        cached = _cached(case_dir, fingerprint)
         if cached is not None:
             entry = dict(cached)
             entry["previous_status"] = entry.get("status")
@@ -1048,38 +1154,25 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
             return entry
 
     paths = {
-        "landscape30": fire_dir / "landscape30.tif",
-        "landscape": fire_dir / "landscape_375m.tif",
-        "filled_mask": fire_dir / "landscape_filled.tif",
-        "ignition": fire_dir / "ignition.shp",
-        "speed_asc": fire_dir / "wind_speed.asc",
-        "dir_asc": fire_dir / "wind_dir.asc",
-        "inputs": fire_dir / "mtt_inputs.txt",
-        "cmd": fire_dir / "mtt_cmd.txt",
-        "out_base": fire_dir / "mtt",
-        "arrival": fire_dir / "mtt_MTT_ArrivalTime.tif",
-        "ignition_grid": fire_dir / "mtt_MTT_Ignition.tif",
-        "datagrid": fire_dir / "arrival_datagrid.npz",
-        "runlog": fire_dir / "mtt_run.log",
+        "landscape": case_dir / "landscape_375m.tif",
+        "filled_mask": case_dir / "landscape_filled.tif",
+        "ignition": case_dir / "ignition.shp",
+        "speed_asc": case_dir / "wind_speed.asc",
+        "dir_asc": case_dir / "wind_dir.asc",
+        "inputs": case_dir / "mtt_inputs.txt",
+        "cmd": case_dir / "mtt_cmd.txt",
+        "out_base": case_dir / "mtt",
+        "arrival": case_dir / "mtt_MTT_ArrivalTime.tif",
+        "ignition_grid": case_dir / "mtt_MTT_Ignition.tif",
+        "datagrid": case_dir / "arrival_datagrid.npz",
+        "runlog": case_dir / "mtt_run.log",
     }
 
-    pad = 0.01
-    fetched = fetch_landscape(fire_dir, bbox_4326(lg, pad), email or "",
-                              version, farsite_repo, tools_python)
-    try:
-        fill = aggregate_landscape(fetched, lg, paths["landscape"],
-                                   mask_path=paths["filled_mask"])
-    except LandscapeCoverageError:
-        # One retry with a larger LFPS AOI before declaring the fire failed.
-        for stale in (paths["landscape30"], Path(str(fetched) + ".aux.xml")):
-            Path(stale).unlink(missing_ok=True)
-        fetched = fetch_landscape(fire_dir, bbox_4326(lg, 0.03), email or "",
-                                  version, farsite_repo, tools_python)
-        fill = aggregate_landscape(fetched, lg, paths["landscape"],
-                                   mask_path=paths["filled_mask"])
+    lg = landscape_grid(frame, res_m)
+    fill = landscape(lg, paths["landscape"], paths["filled_mask"])
 
     geom = to_landscape_crs(
-        ignition_geometry(X[0], window_transform(samples.iloc[0])), lg)
+        ignition_geometry(X[0], window_transform(rows.iloc[0])), lg)
     write_ignition_shp(paths["ignition"].with_suffix(""), geom)
     cells = ignition_cells(geom, lg)
     with rasterio.open(paths["landscape"]) as src:
@@ -1092,20 +1185,22 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         "error": None,
         "data": {
             "n_samples": n_samples,
-            "t_first": str(samples.iloc[0]["t_input"]),
-            "t_last": str(samples.iloc[-1]["t_label"]),
+            "t_first": str(rows.iloc[0]["t_input"]),
+            "t_last": str(rows.iloc[-1]["t_label"]),
             "wall_hours": WALL_HOURS_PER_STEP * n_samples,
             "sim_minutes": sim_minutes,
-            "union_row0": grid.row0,
-            "union_col0": grid.col0,
-            "union_rows": grid.rows,
-            "union_cols": grid.cols,
-            "lat0": grid.lat0,
-            "lon0": grid.lon0,
-            "res_deg": grid.res_deg,
+            "union_row0": frame.row0,
+            "union_col0": frame.col0,
+            "union_rows": frame.rows,
+            "union_cols": frame.cols,
+            "lat0": frame.lat0,
+            "lon0": frame.lon0,
+            "res_deg": frame.res_deg,
+            "chain_start": int(chain["start"]) if chain is not None else None,
+            "chain_len": int(chain["length"]) if chain is not None else None,
         },
         "landfire": {"version": version, "requested_version": requested,
-                     "bbox": bbox_4326(lg, pad), "source_res_m": SRC_RES_M},
+                     "bbox": landfire_bbox, "source_res_m": SRC_RES_M},
         "landscape": {"path": str(paths["landscape"]), "crs": "EPSG:5070",
                       "res_m": lg.res_m, "rows": lg.rows, "cols": lg.cols,
                       "xmin": lg.xmin, "ymin": lg.ymin, "xmax": lg.xmax,
@@ -1133,10 +1228,10 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         entry["error"] = (
             "the observed first-frame perimeter covers no burnable 375 m cell; "
             "MTT would abort with 'No fire on landscape'")
-        _write_build(fire_dir, fingerprint, entry)
+        _write_build(case_dir, fingerprint, entry)
         return entry
 
-    wind = wind_field(X, samples, grid, lg, channel_index(real_data))
+    wind = wind_field(X, rows, frame, lg, channel_index(real_data))
     write_wind_asc(paths["speed_asc"], wind.speed, lg)
     write_wind_asc(paths["dir_asc"], wind.direction, lg)
     entry["wind"] = {
@@ -1159,7 +1254,7 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         # attempt's output if the run dies before writing.
         for stale in (paths["arrival"], paths["ignition_grid"]):
             Path(stale).unlink(missing_ok=True)
-        rc, seconds = run_mtt(mtt_exe, paths["cmd"], fire_dir, mtt_bin_dir,
+        rc, seconds = run_mtt(mtt_exe, paths["cmd"], case_dir, mtt_bin_dir,
                               paths["runlog"])
         entry["run"]["rc"] = rc
         entry["run"]["seconds"] = round(seconds, 3)
@@ -1175,15 +1270,152 @@ def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
         if note is not None:
             entry["run"]["note"] = note
         if status == "ok":
-            info = arrival_to_datagrid(paths["arrival"], grid, lg,
+            info = arrival_to_datagrid(paths["arrival"], frame, lg,
                                        paths["datagrid"])
             entry["arrival_datagrid"] = {
                 "path": info["path"], "unburned": UNBURNED,
                 "outside": None}
             entry["edge_burn_cells"] = info["edge_burn_cells"]
 
-    _write_build(fire_dir, fingerprint, entry)
+    _write_build(case_dir, fingerprint, entry)
     return entry
+
+
+def build_fire(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
+               split: str, email: str | None, landfire_version: str | None,
+               farsite_repo: Path, tools_python: str,
+               mtt_exe: Path | None, mtt_bin_dir: Path,
+               force: bool = False, res_m: float = RES_M) -> dict[str, Any]:
+    """Assemble (and optionally run) the whole-fire MTT baseline for one fire."""
+
+    real_data = Path(real_data)
+    fire_dir = Path(out_root) / "fires" / fire_id
+    fire_dir.mkdir(parents=True, exist_ok=True)
+
+    X, _y, samples = load_fire(real_data, fire_id)
+    grid = union_grid(samples)
+    lg = landscape_grid(grid, res_m)
+    n_samples = len(samples)
+    seed = zlib.crc32(fire_id.encode()) & 0x7FFFFFFF
+    requested, version = lfps_version(fires_row, landfire_version)
+
+    fingerprint = _fingerprint(fire_id=fire_id, split=split, res_m=res_m,
+                               version=version, grid=grid, n_samples=n_samples,
+                               sim_minutes=MINUTES_PER_STEP * n_samples,
+                               seed=seed)
+    if not force:
+        cached = _cached(fire_dir, fingerprint)
+        if cached is not None:
+            entry = dict(cached)
+            entry["previous_status"] = entry.get("status")
+            entry["status"] = "cached"
+            return entry
+
+    # The fetch bbox is recorded in the entry, so coverage is settled here
+    # (one retry with a wider LFPS AOI) rather than after the aggregation.
+    bbox = bbox_4326(lg, 0.01)
+    fetched = fetch_landscape(fire_dir, bbox, email or "", version,
+                              farsite_repo, tools_python)
+    with rasterio.open(fetched) as src:
+        covers = _source_covers(src.bounds, src.res, lg)
+    if not covers:
+        for stale in (fire_dir / "landscape30.tif",
+                      fire_dir / "landscape30.tif.aux.xml"):
+            Path(stale).unlink(missing_ok=True)
+        bbox = bbox_4326(lg, 0.03)
+        fetched = fetch_landscape(fire_dir, bbox, email or "", version,
+                                  farsite_repo, tools_python)
+
+    return _assemble_case(
+        case_dir=fire_dir, real_data=real_data, fire_id=fire_id, split=split,
+        X=X, rows=samples, frame=grid, version=version, requested=requested,
+        landfire_bbox=bbox,
+        landscape=lambda lgd, dst, mask: aggregate_landscape(
+            fetched, lgd, dst, mask_path=mask),
+        mtt_exe=mtt_exe, mtt_bin_dir=Path(mtt_bin_dir), seed=seed,
+        force=force, res_m=res_m)
+
+
+def build_chains(*, real_data: Path, out_root: Path, fire_id: str, fires_row,
+                 split: str, email: str | None, landfire_version: str | None,
+                 farsite_repo: Path, tools_python: str,
+                 mtt_exe: Path | None, mtt_bin_dir: Path,
+                 windows: list[tuple[int, int]], force: bool = False,
+                 res_m: float = RES_M) -> dict[str, Any]:
+    """The whole-fire MTT run plus one run per ``six_day`` chain.
+
+    The whole-fire run is kept (``full_life`` and the figures read it). Each
+    chain is simulated on its start sample's window, ignited by that sample's
+    observed perimeter, forced by the mean wind of its own steps, on a landscape
+    cropped from the fire-level 375 m raster. A chain that cannot be built is
+    recorded as failed and the remaining windows still run.
+    """
+    real_data = Path(real_data)
+    out_root = Path(out_root)
+    fire_dir = out_root / "fires" / fire_id
+    entry = build_fire(real_data=real_data, out_root=out_root, fire_id=fire_id,
+                       fires_row=fires_row, split=split, email=email,
+                       landfire_version=landfire_version,
+                       farsite_repo=farsite_repo, tools_python=tools_python,
+                       mtt_exe=mtt_exe, mtt_bin_dir=mtt_bin_dir, force=force,
+                       res_m=res_m)
+
+    X, _y, samples = load_fire(real_data, fire_id)
+    n = len(samples)
+    # Same values as build_fire so a chain and the fire agree on the release.
+    requested, version = lfps_version(fires_row, landfire_version)
+    landfire_bbox = str((entry.get("landfire") or {}).get("bbox") or "")
+    wins = sorted((int(s), int(length)) for s, length in windows)
+
+    chains: dict[str, Any] = {}
+    for start, length in wins:
+        if not 0 <= start < n or length < 1 or start + length > n:
+            raise MttBuildError(
+                f"{fire_id}: chain start={start} len={length} is not inside the "
+                f"fire's {n} samples")
+        case_dir = fire_dir / "chains" / f"{start:03d}"
+        seed = zlib.crc32(f"{fire_id}@{start}".encode()) & 0x7FFFFFFF
+        chain = {"start": start, "length": length}
+
+        def landscape(lgd, dst, mask_dst):
+            for path in (fire_dir / "landscape_375m.tif",
+                         fire_dir / "landscape_filled.tif"):
+                if not Path(path).exists():
+                    raise MttBuildError(
+                        f"missing whole-fire landscape {path}; rebuild the fire")
+            return crop_landscape(fire_dir / "landscape_375m.tif", lgd, dst,
+                                  mask_src=fire_dir / "landscape_filled.tif",
+                                  mask_dst=mask_dst)
+
+        try:
+            chains[str(start)] = _assemble_case(
+                case_dir=case_dir, real_data=real_data, fire_id=fire_id,
+                split=split, X=X[start:start + length],
+                rows=samples.iloc[start:start + length].reset_index(drop=True),
+                frame=chain_frame(samples, start), version=version,
+                requested=requested, landfire_bbox=landfire_bbox,
+                landscape=landscape, mtt_exe=mtt_exe,
+                mtt_bin_dir=Path(mtt_bin_dir), seed=seed, chain=chain,
+                force=force, res_m=res_m)
+        except MttBuildError as exc:
+            # An unusable window costs only that window.
+            chains[str(start)] = {"status": "failed", "error": str(exc),
+                                  "data": {"chain_start": start,
+                                           "chain_len": length}}
+
+    counts: dict[str, int] = {}
+    for chain_entry in chains.values():
+        status = chain_entry["status"]
+        counts[status] = counts.get(status, 0) + 1
+    fire_entry = dict(entry)
+    fire_entry["mode"] = "chains"
+    fire_entry["chains"] = chains
+    fire_entry["chain_summary"] = counts
+    # build.json stays the whole-fire cache marker; chains.json carries the lot.
+    (fire_dir / "chains.json").write_text(
+        json.dumps({"windows": [[s, L] for s, L in wins], "entry": fire_entry},
+                   indent=2, default=json_default) + "\n")
+    return fire_entry
 
 
 def _write_build(fire_dir: Path, fingerprint: dict[str, Any],
