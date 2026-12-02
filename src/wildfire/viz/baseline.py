@@ -1,18 +1,16 @@
-"""Visualizations for the real-data baseline.
+"""Footprint classifier and duration analyses for the real-data baseline.
 
-Three figures per fire, all overlaid on the elevation under the fire (read from
-the real data — no basemap or API call):
+Two consumers stay here:
 
-* ``final_arrival_comparison`` — side-by-side real vs predicted fire arrival
-  time (first-burn hours) over terrain,
-* ``wind_coherence`` — the same pair with the mean wind over the rollout drawn
-  as a quiver field, so spread direction can be read against the wind,
-* ``direct_comparison`` — the final real and predicted footprints overlaid on
-  terrain, classified cell by cell (true positive / false positive / false
-  negative / already burning at the forecast start).
+* the TensorBoard image of a rollout's final footprint
+  (:func:`render_direct_comparison_array`), classified cell by cell (true
+  positive / false positive / false negative / already burning at the forecast
+  start) and returned as an RGB array so the training loop can track it;
+* the aggregate "metric vs fire length" analyses (:func:`duration_bin_summary`,
+  :func:`render_duration_metrics`).
 
-Arrival maps use ``YlOrRd`` on a shared hour scale: early fire approaches
-yellow, late fire approaches red. Unburned cells are transparent.
+The per-fire figures are now the forecast-GIF suite (``wildfire.viz.forecast``),
+written through ``wildfire.viz.bundles``.
 """
 
 from __future__ import annotations
@@ -26,10 +24,8 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import LightSource, ListedColormap, Normalize
+from matplotlib.colors import ListedColormap
 from matplotlib.patches import Patch
-
-CMAP_ARRIVAL = "YlOrRd"
 
 # Direct-comparison classes (spec: yellow = both burned, blue = predicted only,
 # red = real only, gray = the fire already burning when the forecast started).
@@ -39,157 +35,12 @@ COLOR_FN = "#d62728"      # false negative (real grew, predicted did not)
 COLOR_START = "#9e9e9e"   # fire at forecast start
 
 
-def _finite_elev(rollout):
-    """Elevation with NaN cells filled by the local mean (for the relief)."""
-    elev = np.asarray(rollout.elev, dtype=float)
-    if not np.isfinite(elev).any():
-        return np.zeros(elev.shape, dtype=float)
-    return np.where(np.isfinite(elev), elev, np.nanmean(elev))
-
-
-def _draw_terrain(ax, rollout, alpha=1.0):
-    """Elevation relief as a background layer (hillshade + terrain colormap)."""
-    elev = _finite_elev(rollout)
-    ls = LightSource(azdeg=315, altdeg=45)
-    rgb = ls.shade(elev, cmap=plt.get_cmap("terrain"), blend_mode="soft",
-                   vert_exag=1.0, dx=rollout.cell_m, dy=rollout.cell_m)
-    ax.imshow(rgb, origin="lower", interpolation="bilinear", alpha=alpha,
-              zorder=0, extent=[0, elev.shape[1], 0, elev.shape[0]])
-
-
-def _draw_nonburnable(ax, rollout):
-    """Non-burnable fuel cells solid black over the terrain; burnable transparent.
-
-    The layer sits above the relief and below the fire overlays, so the fire
-    footprint stays readable while the burnable/non-burnable structure of the
-    landscape is visible everywhere else.
-    """
-    mask = getattr(rollout, "nonburnable", None)
-    if mask is None:
-        return None
-    mask = np.asarray(mask, dtype=bool)
-    if mask.shape != rollout.elev.shape or not mask.any():
-        return None
-    layer = np.where(mask, 0.0, np.nan)
-    return ax.imshow(
-        layer, cmap=ListedColormap(["black"]), vmin=0.0, vmax=1.0,
-        origin="lower", interpolation="nearest", zorder=1,
-        extent=[0, mask.shape[1], 0, mask.shape[0]])
-
-
-def _draw_arrival(ax, arr, vmax, alpha=0.8):
-    """Arrival hours over the terrain layer (NaN cells stay transparent)."""
-    masked = np.where(np.isfinite(arr), arr, np.nan)
-    return ax.imshow(masked, cmap=CMAP_ARRIVAL, origin="lower", alpha=alpha,
-                     vmin=0.0, vmax=vmax, zorder=2,
-                     extent=[0, arr.shape[1], 0, arr.shape[0]])
-
-
-def _arrival_vmax(rollout) -> float:
-    """Shared color maximum for the predicted and real arrival maps."""
-    finite = np.concatenate([
-        rollout.pred_arrival_hours[np.isfinite(rollout.pred_arrival_hours)],
-        rollout.truth_arrival_hours[np.isfinite(rollout.truth_arrival_hours)],
-    ])
-    if finite.size == 0:
-        return max(rollout.duration_hours, 1.0)
-    return float(max(finite.max(), 1e-6))
-
-
-def _quiver_wind(ax, rollout, n_arrows=12):
-    """Mean rollout wind as a quiver field; returns (mean_speed, mean_dir)."""
-    if rollout.wind_u is None or rollout.wind_v is None:
-        return None
-    u = np.asarray(rollout.wind_u, dtype=float)
-    v = np.asarray(rollout.wind_v, dtype=float)
-    h, w = u.shape
-    step = max(1, h // n_arrows)
-    yy, xx = np.mgrid[0:h:step, 0:w:step]
-    uu = u[::step, ::step]
-    vv = v[::step, ::step]
-    mean_speed = float(np.sqrt(uu ** 2 + vv ** 2).mean())
-    # Wind direction (meteorological: where the wind comes FROM).
-    mean_dir = (np.degrees(np.arctan2(-float(uu.mean()), -float(vv.mean())))
-                + 360) % 360
-    ax.quiver(xx, yy, uu, vv, angles="xy", scale_units="xy",
-              scale=1.0 / (step * 0.35), color="black", alpha=0.75,
-              width=0.003, headwidth=3.0)
-    return mean_speed, mean_dir
-
-
-def _titles(rollout, subtitle=""):
-    head = f"{rollout.name} ({rollout.fire_id}) — {rollout.year} {rollout.state}"
-    detail = (f"{rollout.start_label} start sample {rollout.start_step}, "
-              f"{rollout.n_steps} steps / {rollout.duration_hours:.0f} h")
-    if subtitle:
-        detail = f"{detail}   |   {subtitle}"
-    return head, detail
-
-
 def _save(fig, out_png):
     out_png = Path(out_png)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_png, dpi=130, bbox_inches="tight")
     plt.close(fig)
     return str(out_png)
-
-
-def _final_arrival_figure(rollout, subtitle=""):
-    """Figure for :func:`render_final_arrival_comparison` (no file I/O)."""
-    vmax = _arrival_vmax(rollout)
-    norm = Normalize(vmin=0.0, vmax=vmax)
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 6))
-    for ax, arr, title in (
-        (axes[0], rollout.truth_arrival_hours, "Real (FEDS) arrival time"),
-        (axes[1], rollout.pred_arrival_hours,
-         f"{rollout.pred_label} arrival time"),
-    ):
-        _draw_terrain(ax, rollout)
-        _draw_nonburnable(ax, rollout)
-        im = _draw_arrival(ax, arr, vmax)
-        ax.set_title(title)
-        ax.set_xlabel("east (cells)")
-        ax.set_ylabel("north (cells)")
-    cbar = fig.colorbar(im, ax=axes, fraction=0.035, pad=0.02)
-    cbar.set_label(f"fire arrival (hours since {rollout.start_label} start)")
-    head, detail = _titles(rollout, subtitle)
-    fig.suptitle(f"{head}\n{detail}", fontsize=11)
-    return fig
-
-
-def render_final_arrival_comparison(rollout, out_png, subtitle=""):
-    """Real vs predicted fire arrival time over terrain (shared hour scale)."""
-    return _save(_final_arrival_figure(rollout, subtitle), out_png)
-
-
-def render_wind_coherence(rollout, out_png, subtitle=""):
-    """Arrival time maps with the rollout-mean wind quiver overlain."""
-    vmax = _arrival_vmax(rollout)
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 6))
-    wind_stats = None
-    for ax, arr, title in (
-        (axes[0], rollout.truth_arrival_hours, "Real (FEDS) arrival time"),
-        (axes[1], rollout.pred_arrival_hours,
-         f"{rollout.pred_label} arrival time"),
-    ):
-        _draw_terrain(ax, rollout)
-        _draw_nonburnable(ax, rollout)
-        im = _draw_arrival(ax, arr, vmax)
-        wind_stats = _quiver_wind(ax, rollout)
-        ax.set_title(title)
-        ax.set_xlabel("east (cells)")
-        ax.set_ylabel("north (cells)")
-    cbar = fig.colorbar(im, ax=axes, fraction=0.035, pad=0.02)
-    label = f"fire arrival (hours since {rollout.start_label} start)"
-    if wind_stats is not None:
-        speed, direction = wind_stats
-        label += f"\nquiver: mean wind {speed:.1f} m/s from {direction:.0f}°"
-    else:
-        label += "\nquiver: wind channels not loaded"
-    cbar.set_label(label)
-    head, detail = _titles(rollout, subtitle)
-    fig.suptitle(f"{head}\n{detail}", fontsize=11)
-    return _save(fig, out_png)
 
 
 def classify_masks(pred, truth, scored, perim0):
@@ -220,17 +71,14 @@ def classify_final(rollout):
                           rollout.scored[-1], rollout.perim0)
 
 
-def _direct_figure(classes, title, on_terrain=None, start_label="forecast"):
-    """Class-coloured footprint figure; ``on_terrain`` is a rollout or ``None``."""
+def _direct_figure(classes, title, start_label="forecast"):
+    """Class-coloured footprint figure (flat background, no terrain)."""
     from matplotlib.colors import BoundaryNorm
 
     cmap = ListedColormap(["#ffffff00", COLOR_START, COLOR_TP, COLOR_FP, COLOR_FN])
     norm = BoundaryNorm(np.arange(-0.5, 5.5, 1.0), cmap.N)
 
     fig, ax = plt.subplots(figsize=(8.5, 7.5))
-    if on_terrain is not None:
-        _draw_terrain(ax, on_terrain)
-        _draw_nonburnable(ax, on_terrain)
     ax.imshow(classes, cmap=cmap, norm=norm, origin="lower", alpha=1.0,
               interpolation="nearest", zorder=3,
               extent=[0, classes.shape[1], 0, classes.shape[0]])
@@ -255,26 +103,12 @@ def _direct_figure(classes, title, on_terrain=None, start_label="forecast"):
     return fig
 
 
-def render_direct_comparison(rollout, out_png, subtitle=""):
-    """Final real vs predicted footprint on terrain, cell-classified."""
-    head, detail = _titles(rollout, subtitle)
-    fig = _direct_figure(
-        classify_final(rollout),
-        f"{head}\nFinal {rollout.n_steps} steps / "
-        f"{rollout.duration_hours:.0f} h   |   {subtitle}",
-        on_terrain=rollout,
-        start_label=rollout.start_label,
-    )
-    return _save(fig, out_png)
-
-
 def render_direct_comparison_array(pred, truth, scored, perim0, title,
                                    dpi=90):
     """Class-coloured final footprint as a uint8 RGB array (TensorBoard).
 
-    Same colour coding as :func:`render_direct_comparison` but without terrain:
-    the training loop only carries masks (no elevation), and a flat background
-    keeps the tracked image legible at TensorBoard size.
+    Flat background: the training loop only carries masks (no elevation), and a
+    flat background keeps the tracked image legible at TensorBoard size.
     """
     fig = _direct_figure(classify_masks(pred, truth, scored, perim0), title)
     return render_to_array(fig, dpi)

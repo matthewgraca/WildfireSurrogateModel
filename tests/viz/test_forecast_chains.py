@@ -1,4 +1,4 @@
-"""Tests for the six-day chain visualizations (wildfire.runners.viz_mtt_chains).
+"""Tests for the forecast bundle/GIF renderer (wildfire.viz.bundles).
 
 The fixture real root grows a fire in 18-row bands per 12-hour step, so a chain
 arrival field whose minutes are ``band * 180`` must reproduce the chain's
@@ -8,16 +8,16 @@ that disagrees with the metrics is a bug in one of them.
 """
 
 import json
-import shutil
 
-import h5py
 import numpy as np
 import pandas as pd
 import pytest
 from PIL import Image
 
 from wildfire.baseline import rollout as chain_ops
-from wildfire.runners import viz_mtt_chains as vm
+from wildfire.baseline.dataset import RealDataStore
+from wildfire.runners import eval_mtt
+from wildfire.simulator import eval as mtt_eval
 from wildfire.viz import bundles as bviz
 
 WIN = 135
@@ -27,6 +27,7 @@ BAND_MIN = 180.0
 FIRE = "V5_2020_2020_00001"
 START, LEN = 0, 4
 ROW0, COL0 = 10, 20          # fire's first sample window: the chain's frame
+CHANNELS = ["perimeter", "elev", "fbfm_mode", "wn_u10", "wn_v10"]
 
 
 def _band_grid(size=CANVAS):
@@ -39,36 +40,15 @@ def _band_grid(size=CANVAS):
 
 
 @pytest.fixture()
-def viz_tree(real_root, tmp_path):
-    """A copy of the fixture real root with every channel the renderer draws."""
-    root = tmp_path / "real"
-    shutil.copytree(real_root, root)
-    channels = json.loads((root / "channels.json").read_text())
-    first = len(channels)
-    for k, name in enumerate(("rh2", "cc", "wfpi", "fbfm_nonburnable",
-                              "lc_water_barren")):
-        channels.append({"index": first + k, "name": name,
-                         "product": "test", "cadence": "window_mean"})
-    (root / "channels.json").write_text(json.dumps(channels))
-    for path in sorted((root / "canvas").glob("*.nc")):
-        status = json.loads((root / "status" / f"{path.stem}.json").read_text())
-        n = len(status["samples"])
-        with h5py.File(path, "a") as f:
-            size = f["elev"].shape[0]
-            # (frames, side, side) where the chains cut per frame, else static
-            f.create_dataset("rh2", data=np.full((n, size, size), 35.0, np.float32))
-            f.create_dataset("wfpi", data=np.full((n, size, size), 0.4, np.float32))
-            f.create_dataset("cc", data=np.full((size, size), 0.5, np.float32))
-            f.create_dataset("fbfm_nonburnable", data=np.zeros((size, size), np.float32))
-            f.create_dataset("lc_water_barren", data=np.zeros((size, size), np.float32))
-    return root
+def store(renderer_real_root):
+    """The chain's own channels, raw (the evaluation never normalizes)."""
+    return RealDataStore(renderer_real_root, channels=CHANNELS,
+                         load_norm_stats=False)
 
 
 @pytest.fixture()
-def chain_base(viz_tree, tmp_path):
+def chain_base(tmp_path):
     """A chain-mode baseline tree: one simulated chain, fire A at start 0."""
-    from wildfire.simulator import eval as mtt_eval
-
     root = tmp_path / "chain-baseline"
     chain_dir = root / "fires" / FIRE / "chains" / f"{START:03d}"
     chain_dir.mkdir(parents=True)
@@ -113,31 +93,48 @@ def chain_base(viz_tree, tmp_path):
     return mtt_eval.read_baseline(root)
 
 
-def test_forecast_masks_follow_the_tree_thresholds(chain_base, viz_tree):
-    masks, length = vm._forecast_masks(chain_base, FIRE, START)
-    cd = chain_ops.chain_data(chain_ops.Chain(FIRE, START, LEN), viz_tree,
-                              viz_tree / "canvas")
-    assert length == LEN == cd.chain.length
-    assert masks.shape == cd.truth.shape == (LEN, WIN, WIN)
-    assert np.array_equal(masks, cd.truth)
+def test_forecast_masks_follow_the_tree_thresholds(chain_base, store,
+                                                   renderer_real_root):
+    rollout = mtt_eval.build_rollout(store, chain_base, FIRE, start=START,
+                                     length=LEN)
+    cd = chain_ops.chain_data(chain_ops.Chain(FIRE, START, LEN),
+                              renderer_real_root,
+                              renderer_real_root / "canvas")
+    assert rollout.n_steps == LEN == cd.chain.length
+    pred = np.stack(rollout.pred)
+    assert pred.shape == cd.truth.shape == (LEN, WIN, WIN)
+    assert np.array_equal(pred, cd.truth)
 
 
-def test_render_fire_writes_chain_gif_and_png(chain_base, viz_tree, tmp_path):
+def test_render_rollouts_writes_chain_gif_and_png(chain_base, store,
+                                                  renderer_real_root,
+                                                  tmp_path):
+    rollout = mtt_eval.build_rollout(store, chain_base, FIRE, start=START,
+                                     length=LEN)
     out = tmp_path / "viz"
+    rendered = bviz.render_rollouts(renderer_real_root, [rollout], out)
+    bundle = out / "bundles" / f"{FIRE}_s{START:02d}.npz"
     gif = out / f"{FIRE}_s{START:02d}.gif"
-    assert vm.render_fire(chain_base, viz_tree, FIRE, out, name="Alpha") == [gif]
+    assert rendered == {"dir": out, "bundles": [bundle], "gifs": [gif],
+                        "animation": None}
+    assert bundle.is_file()
     assert gif.is_file()
     assert gif.with_suffix(".png").is_file()
-    assert (out / "bundles" / f"{FIRE}_s{START:02d}.npz").is_file()
     with Image.open(gif) as im:
         assert im.n_frames == LEN + 1
 
 
-def test_render_sequence_drops_repeated_first_frame(chain_base, viz_tree, tmp_path):
+def test_render_sequence_drops_repeated_first_frame(chain_base, store,
+                                                    renderer_real_root,
+                                                    tmp_path):
+    rollout = mtt_eval.build_rollout(store, chain_base, FIRE, start=START,
+                                     length=LEN)
     out = tmp_path / "viz"
-    assert vm.render_fire(chain_base, viz_tree, FIRE, out, single=True) == \
-        [out / f"{FIRE}_all.gif"]
+    rendered = bviz.render_rollouts(renderer_real_root, [rollout], out,
+                                    single=True)
     # --single writes the combined animation only, plus the last chain's PNG
+    assert rendered["gifs"] == []
+    assert rendered["animation"] == out / f"{FIRE}_all.gif"
     assert not (out / f"{FIRE}_s{START:02d}.gif").exists()
     assert not (out / f"{FIRE}_s{START:02d}.png").exists()
     assert (out / f"{FIRE}_all.png").is_file()
@@ -147,3 +144,36 @@ def test_render_sequence_drops_repeated_first_frame(chain_base, viz_tree, tmp_pa
     assert gif.with_suffix(".png").is_file()
     with Image.open(gif) as im:
         assert im.n_frames == 2 * (LEN + 1) - 1
+
+
+def test_eval_mtt_vis_only_writes_the_folded_gif(chain_base,
+                                                 renderer_real_root,
+                                                 tmp_path):
+    out = tmp_path / "eval"
+    code = eval_mtt.main([
+        "--baseline-dir", str(chain_base.root),
+        "--real-data", str(renderer_real_root),
+        "--output-dir", str(out),
+        "--max-fires", "1", "--vis-only", "--single", "--all-chains",
+    ])
+    assert code == 0
+    gif = out / "fires" / f"Alpha_{FIRE}" / f"{FIRE}_all.gif"
+    assert gif.is_file()
+    assert gif.with_suffix(".png").is_file()
+    assert (out / "fires" / f"Alpha_{FIRE}" / "bundles" /
+            f"{FIRE}_s{START:02d}.npz").is_file()
+
+
+def test_eval_mtt_chain_start_keeps_one_chain(chain_base, renderer_real_root,
+                                             tmp_path):
+    out = tmp_path / "eval"
+    code = eval_mtt.main([
+        "--baseline-dir", str(chain_base.root),
+        "--real-data", str(renderer_real_root),
+        "--out", str(out),                       # the folded --out alias
+        "--max-fires", "1", "--vis-only", "--chain-start", str(START),
+    ])
+    assert code == 0
+    gif = out / "fires" / f"Alpha_{FIRE}" / f"{FIRE}_s{START:02d}.gif"
+    assert gif.is_file() and gif.with_suffix(".png").is_file()
+    assert not (out / "fires" / f"Alpha_{FIRE}" / f"{FIRE}_all.gif").exists()

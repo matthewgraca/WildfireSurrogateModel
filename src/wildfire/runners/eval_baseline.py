@@ -32,23 +32,27 @@ precision/recall pair is what makes a low ``final_iou`` interpretable. Other
 registered metrics (dice, arrival MAE, persistence baseline, ...) are opt-in
 with ``--metrics name,name`` or ``--metrics all``.
 
-Figures, one directory per fire (terrain from the real data, no basemap API)
+Figures: the forecast-GIF suite of ``wildfire.viz.forecast``, one directory per
+fire, drawn from the same bundles a model would be scored on::
 
-  * ``final_arrival_comparison.png`` - real vs predicted fire arrival time
-    (YlOrRd, early = yellow, late = red) over elevation,
-  * ``wind_coherence.png``           - the same pair with the mean rollout wind
-    as a quiver field,
-  * ``direct_comparison.png``        - final real vs predicted footprint on
-    elevation: yellow = both, blue = predicted only, red = real only, gray =
-    the fire already burning at the forecast start.
+  <out>/fires/<name>_<fire_id>/
+    bundles/<fire_id>_s<start>.npz   raw inputs, start perimeter, truth, forecast
+    <fire_id>_s<start>.gif           one chain: forecast vs observed, frame by frame
+    <fire_id>_s<start>.png           that chain's last frame
+    <fire_id>_all.gif                every chain as one animation (``--single``)
+
+The bundles carry the chain's raw canvas fields, so the figure shows what the
+model was given, not a re-normalized view. A real product missing any field the
+renderer draws (``wildfire.viz.bundles.REQUIRED_CHANNELS``) skips the figures and
+still writes the metrics.
 
     # whole validation set, 5 figures, default metrics
     python -m wildfire.runners.eval_baseline --run-dir /mnt/wildfire/surrogate-model/real-baseline \
         --real-data /mnt/wildfire/real-data/v5_wildfires_2026-10-08
 
-    # one specific fire, extra metrics
+    # one specific fire as a single animation, extra metrics
     python -m wildfire.runners.eval_baseline --run-dir ... --real-data ... \
-        --fire-name "Camp" --year 2020 --metrics all
+        --fire-name "Camp" --year 2020 --metrics all --single
 """
 
 import argparse
@@ -64,11 +68,11 @@ import yaml
 from tqdm import tqdm
 
 from wildfire.metrics import real as rm
-from wildfire.viz import baseline as rv
+from wildfire.viz import bundles as bviz
 from wildfire.baseline.dataset import RealDataStore
 from wildfire.baseline.evaluation import (FULL_LIFE, PROTOCOLS, SIX_DAY,
                                           chain_cuts, score_windows)
-from wildfire.baseline.infer import build_model, rollout_fire
+from wildfire.baseline.infer import build_model, chain_rollout
 
 _DEFAULT_METRICS = ",".join(rm.DEFAULT_METRICS)
 
@@ -176,6 +180,9 @@ def main(argv=None):
                         f"(default {_DEFAULT_METRICS})")
     p.add_argument("--num-visuals", type=int, default=5,
                    help="how many fires to draw figures for (0 = none)")
+    p.add_argument("--single", action="store_true",
+                   help="one combined animation per fire instead of one GIF "
+                        "per chain")
     p.add_argument("--fire-id", help="visualize a specific real-data fire id")
     p.add_argument("--fire-name", help="fire name to visualize")
     p.add_argument("--year", type=int, help="year paired with --fire-name")
@@ -228,13 +235,10 @@ def main(argv=None):
     # --- inference + metrics ---------------------------------------------
     def score_fire(fire_id):
         """The protocol's window rollouts for one fire, in start order."""
-        out = []
-        for start, length in chain_cuts(store, fire_id, args.eval_protocol):
-            chain = store.build_chain(fire_id, start, chain_len=length)
-            rollout = rollout_fire(model, store, fire_id, device=device,
-                                   chain=chain)
-            out.append((start, rollout))
-        return out
+        return [(start, chain_rollout(model, store, fire_id, start, length,
+                                      device=device))
+                for start, length in chain_cuts(store, fire_id,
+                                                args.eval_protocol)]
 
     window_rollouts, windows_by_fire, window_entries = {}, {}, []
     per_window, per_fire, summary, summary_per_fire = {}, {}, {}, {}
@@ -282,47 +286,58 @@ def main(argv=None):
             outside_split = [fire_id]
     elif args.num_visuals and not args.metrics_only:
         # When nothing was scored (--vis-only) fall back to the split's fires.
+        # Short fires with no protocol window are still eligible: the figure
+        # loop draws their full life instead.
         pool = sorted(per_fire) or sorted(fire_ids)
-        pool = [f for f in pool if chain_cuts(store, f, args.eval_protocol)]
         vis_fires = sorted(random.Random(args.seed).sample(
             pool, min(args.num_visuals, len(pool))))
 
     # --- figures ----------------------------------------------------------
+    if vis_fires:
+        missing = bviz.missing_channels(store.root)
+        if missing:
+            print(f"skipping figures: {store.root} lacks channels {missing}")
+            vis_fires = []
+
     written = []
     per_fire_extra = {}
     for fire_id in vis_fires:
-        try:
-            # A figure shows one trajectory, so it always uses the fire's full
-            # life, whichever protocol scored it.
-            rollout = rollout_fire(model, store, fire_id, device=device)
-        except Exception as exc:  # noqa: BLE001 - reported, not fatal
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            print(f"  skip figure {fire_id}: {type(exc).__name__}: {exc}")
+        cuts = chain_cuts(store, fire_id, args.eval_protocol)
+        if not cuts:
+            # No protocol window (a short fire): draw the whole life instead of
+            # losing the figure.
+            cuts = [(store.first_fire_step(fire_id), None)]
+        rollouts = []
+        for start, length in cuts:
+            rollout = window_rollouts.get((fire_id, start))
+            if rollout is None:
+                try:
+                    rollout = chain_rollout(model, store, fire_id, start,
+                                            length, device=device)
+                except Exception as exc:  # noqa: BLE001 - reported, not fatal
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    print(f"  skip figure {fire_id}@{start}: "
+                          f"{type(exc).__name__}: {exc}")
+                    continue
+            rollouts.append(rollout)
+        if not rollouts:
             continue
-        subtitle = ""
-        metrics = per_fire.get(fire_id)
-        if metrics is None:
-            scored = score_fire(fire_id)
-            if scored:
-                extra = score_windows([(fire_id, start, r) for start, r in scored],
-                                      metric_names)
-                metrics = extra["per_fire"][str(fire_id)]
-                per_fire_extra[fire_id] = metrics
-        bits = [f"{k}={metrics[k]:.3f}" for k in metric_names
-                if metrics and k in metrics]
-        if bits:
-            subtitle = "  ".join(bits)
-        fig_dir = out_dir / "fires" / _slug(rollout.name, fire_id)
-        paths = {
-            "final_arrival_comparison.png":
-                rv.render_final_arrival_comparison(rollout, fig_dir / "final_arrival_comparison.png", subtitle),
-            "wind_coherence.png":
-                rv.render_wind_coherence(rollout, fig_dir / "wind_coherence.png", subtitle),
-            "direct_comparison.png":
-                rv.render_direct_comparison(rollout, fig_dir / "direct_comparison.png", subtitle),
-        }
-        written.append({"fire_id": fire_id, "dir": str(fig_dir), **paths})
+        if fire_id not in per_fire:
+            extra = score_windows(
+                [(fire_id, r.start_step, r) for r in rollouts], metric_names)
+            if str(fire_id) in extra["per_fire"]:
+                per_fire_extra[fire_id] = extra["per_fire"][str(fire_id)]
+        fig_dir = out_dir / "fires" / _slug(rollouts[0].name, fire_id)
+        rendered = bviz.render_rollouts(store.root, rollouts, fig_dir,
+                                        single=args.single)
+        written.append({
+            "fire_id": fire_id, "dir": str(fig_dir),
+            "bundles": [str(p) for p in rendered["bundles"]],
+            "gifs": [str(p) for p in rendered["gifs"]],
+            "animation": (str(rendered["animation"])
+                          if rendered["animation"] else None),
+        })
         print(f"  figures: {fig_dir}")
 
     # --- dump -------------------------------------------------------------

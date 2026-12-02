@@ -1,4 +1,5 @@
 import json
+import shutil
 from datetime import datetime, timedelta
 
 import h5py
@@ -153,6 +154,36 @@ def real_store(real_root):
     from wildfire.baseline.dataset import RealDataStore
 
     return RealDataStore(real_root, norm_stats=real_root / "norm_cache" / "stats.json")
+
+
+@pytest.fixture()
+def renderer_real_root(real_root, tmp_path):
+    """A copy of the fixture real root with every channel the renderer draws.
+
+    The forecast-GIF bundles are written from the raw canvas fields, so a root
+    that only carries the model's channels cannot be rendered at all.
+    """
+    root = tmp_path / "real"
+    shutil.copytree(real_root, root)
+    channels = json.loads((root / "channels.json").read_text())
+    first = len(channels)
+    for k, name in enumerate(("rh2", "wfpi", "cc", "fbfm_nonburnable",
+                              "lc_water_barren")):
+        channels.append({"index": first + k, "name": name,
+                         "product": "test", "cadence": "window_mean"})
+    (root / "channels.json").write_text(json.dumps(channels))
+    for path in sorted((root / "canvas").glob("*.nc")):
+        status = json.loads((root / "status" / f"{path.stem}.json").read_text())
+        n = len(status["samples"])
+        with h5py.File(path, "a") as f:
+            size = f["elev"].shape[0]
+            # (frames, side, side) where the chains cut per frame, else static
+            f.create_dataset("rh2", data=np.full((n, size, size), 35.0, np.float32))
+            f.create_dataset("wfpi", data=np.full((n, size, size), 0.4, np.float32))
+            f.create_dataset("cc", data=np.full((size, size), 0.5, np.float32))
+            f.create_dataset("fbfm_nonburnable", data=np.zeros((size, size), np.float32))
+            f.create_dataset("lc_water_barren", data=np.zeros((size, size), np.float32))
+    return root
 
 
 @pytest.fixture(scope="session")

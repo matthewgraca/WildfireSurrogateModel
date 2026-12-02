@@ -63,14 +63,15 @@ Output layout:
 
 `wildfire.runners.eval_mtt` reads that tree and the real product, matches each
 fire's arrival field to the real labels, and writes metrics plus the same
-per-fire figures the learned baseline produces. It shares the chains, the window
-cuts and the aggregation with `eval_baseline` (`wildfire.baseline.evaluation`),
-so `--eval-protocol six_day` (independent six-day windows, the default) and
-`full_life` (one chain per fire) mean here exactly what they mean there.
+per-fire forecast GIFs the learned baseline produces. It shares the chains, the
+window cuts and the aggregation with `eval_baseline`
+(`wildfire.baseline.evaluation`), so `--eval-protocol six_day` (independent
+six-day windows, the default) and `full_life` (one chain per fire) mean here
+exactly what they mean there.
 
 Which simulated field each protocol reads depends on the baseline:
 
-| baseline | `six_day` | `full_life`, figures |
+| baseline | `six_day` (metrics and figures) | `full_life` |
 |---|---|---|
 | built with `--chains` | the chain's own arrival field at that window's start, burn clock reset to the chain start | the whole-fire run |
 | default (full fire) | the whole-fire field sliced at each window's origin | the whole-fire run |
@@ -85,6 +86,10 @@ python -m wildfire.runners.eval_mtt \
   --eval-protocol six_day
 ```
 
-Metric definitions are in [metrics](metrics.md); the figures are the
-`wildfire.viz.baseline` set described in [visualizations](visualizations.md).
+`--all-chains` draws every protocol chain of every selected fire (`--vis-only`
+for pictures without scoring, `--chain-start` for one chain start), so this
+runner replaces the old bulk chain visualizer.
+
+Metric definitions are in [metrics](metrics.md); the per-fire figures are the
+forecast GIFs described in [visualizations](visualizations.md).
 The adapter itself is `wildfire.simulator.eval`.

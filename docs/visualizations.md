@@ -9,7 +9,8 @@ Every figure lives in `wildfire.viz`:
 | `wildfire.viz.surrogate` | static input channels, mask rollout, final arrival map, plus the saving wrappers `save_input_channels_figure`, `save_rollout_figure`, `save_final_arrival_figure` and `save_ablation_visuals` |
 | `wildfire.viz.diagnostics` | `plot_static_channels` (landscape bands + wind quiver), `plot_burn_process` (input/target at each step) |
 | `wildfire.viz.report` | training curves and the per-scene / overall metrics tables as one PNG |
-| `wildfire.viz.baseline` | the real-data baseline's per-fire figures and the duration-metric panels |
+| `wildfire.viz.baseline` | the real-data baseline's footprint classifier (TensorBoard) and the duration-metric panels |
+| `wildfire.viz.forecast`, `wildfire.viz.bundles` | per-fire forecast GIFs: one bundle per chain (raw inputs, start perimeter, truth, forecast) and several bundles as one animation |
 | `wildfire.viz.realfire` | real-fire rollout: input-channel dumps, arrival map, basemap GIF (the sample builder/step are `wildfire.surrogate.rollout`) |
 | `wildfire.viz.compare` | surrogate-vs-real comparison: per-step GIF, arrival maps, combined basemap, timeline |
 
@@ -18,16 +19,20 @@ Import direction is one-way: `wildfire.viz` reads from `core`, `surrogate`,
 
 ## Real-data baseline figures
 
-Per fire, all over the elevation under the fire (from the real data's `elev`
-channel — no basemap or API call), for a seeded sample of fires
-(`--num-visuals`, default 5) or one named fire
-(`--fire-name "Claremont" --year 2020`, or `--fire-id`):
+The per-fire figures are the forecast-GIF suite of `wildfire.viz.forecast`,
+written from the bundles the model is scored on (`wildfire.viz.bundles`): each
+chain's raw canvas inputs and start perimeter, the observed truth and the
+forecast masks, so the picture and the metrics cannot disagree. Fires come from
+a seeded sample (`--num-visuals`, default 5), one named fire
+(`--fire-name "Claremont" --year 2020`, or `--fire-id`), or — for the MTT
+baseline — every protocol chain (`--all-chains`).
 
 | file | content |
 |---|---|
-| `final_arrival_comparison.png` | real vs predicted fire arrival time on terrain, `YlOrRd` on one shared hour scale (start of the fire yellow → end red) |
-| `wind_coherence.png` | the same pair with the rollout-mean wind (terrain-adjusted `wn_*`, else HRRR `u10/v10`) as a quiver field |
-| `direct_comparison.png` | final real vs predicted footprint cell-by-cell: yellow = true positive, blue = false positive, red = false negative, gray = the fire already burning at the forecast start |
+| `bundles/<fire_id>_s<start>.npz` | one chain: raw inputs, start perimeter, observed truth, forecast masks |
+| `<fire_id>_s<start>.gif` | that chain frame by frame: forecast vs observed perimeter over the inputs, with per-frame growth and IoU scores |
+| `<fire_id>_s<start>.png` | that chain's last frame |
+| `<fire_id>_all.gif` | every chain as one animation (`--single`, whose last frame is also written as `.png`) |
 
 ```text
 <out>/
@@ -35,13 +40,15 @@ channel — no basemap or API call), for a seeded sample of fires
   per_fire.csv            # one row per scored fire
   duration_metrics.png    # from plot_duration_metrics (see metrics.md)
   fires/<name>_<fire_id>/
-    final_arrival_comparison.png
-    wind_coherence.png
-    direct_comparison.png
+    bundles/<fire_id>_s<start>.npz
+    <fire_id>_s<start>.gif
+    <fire_id>_s<start>.png
 ```
 
 The MTT baseline's evaluation writes the same set from its arrival fields
-(`wildfire.runners.eval_mtt`).
+(`wildfire.runners.eval_mtt`, where `--chain-start` keeps one chain start). A
+real product that lacks any field the renderer draws skips the figures and still
+writes the metrics.
 
 ## Surrogate figures
 

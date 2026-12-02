@@ -23,8 +23,9 @@ reads metrics from `wildfire.metrics`; nothing in `wildfire.core` or
 | `wildfire.baseline.tb` | TensorBoard scalars and per-fire figures |
 | `wildfire.baseline.transforms` | per-channel z-score normalization |
 
-Metrics live in `wildfire.metrics.real` ([guide](metrics.md)); the figures in
-`wildfire.viz.baseline` ([guide](visualizations.md)).
+Metrics live in `wildfire.metrics.real` ([guide](metrics.md)); the per-fire
+figures are the forecast GIFs of `wildfire.viz.forecast`/`wildfire.viz.bundles`
+([guide](visualizations.md)).
 
 Two runners do the whole flow:
 

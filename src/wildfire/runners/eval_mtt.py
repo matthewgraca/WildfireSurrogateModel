@@ -12,15 +12,23 @@ baseline's ``eval_real.py`` does, so the two are directly comparable:
                         ``edge_burn_cells``); ``plot_duration_metrics.py`` reads
                         it unchanged
   * ``per_window.csv`` - one row per scored window (``six_day`` only)
-  * ``fires/<fire>_<id>/`` - three figures per drawn fire:
-      ``final_arrival_comparison.png``  real vs MTT arrival time over terrain,
-      ``wind_coherence.png``            the same with the MTT input wind quiver,
-      ``direct_comparison.png``         final footprints: TP / FP / FN / seed
+  * ``fires/<name>_<id>/`` - the forecast-GIF suite of ``wildfire.viz.forecast``,
+      drawn from the bundles the simulator is scored on::
+
+        bundles/<fire_id>_s<start>.npz  raw inputs, start perimeter, truth and
+                                        the MTT forecast of that chain
+        <fire_id>_s<start>.gif          one chain: forecast vs observed, frame
+                                        by frame (plus that last frame as .png)
+        <fire_id>_all.gif               every chain as one animation (``--single``)
 
 The chains, the cuts and the aggregation come from
 ``wildfire.baseline.evaluation``, so ``--eval-protocol six_day`` (independent
 six-day windows, default) and ``--eval-protocol full_life`` mean here exactly
 what they mean for the learned baseline.
+
+This runner is also the bulk visualizer: ``--all-chains`` draws every protocol
+chain of every selected fire (each window on its own simulated frame with a
+chain-mode baseline), and ``--chain-start`` keeps a single chain start.
 
     # the whole test set (all simulated fires in the baseline manifest)
     python -m wildfire.runners.eval_mtt \
@@ -30,6 +38,11 @@ what they mean for the learned baseline.
     # one fire, every registered metric
     python -m wildfire.runners.eval_mtt --baseline-dir ... --real-data ... \
         --fire-id V5NRT_2026_2026_12818 --metrics all
+
+    # every chain of the baseline as GIFs, no scoring, no per-chain GIFs
+    python -m wildfire.runners.eval_mtt --baseline-dir ... --real-data ... \
+        --output-dir /mnt/wildfire/mtt-baseline/viz/chains \
+        --vis-only --all-chains --single
 """
 
 import argparse
@@ -44,7 +57,7 @@ from tqdm import tqdm
 
 from wildfire.metrics import real as rm  # noqa: E402
 from wildfire.simulator import eval as mtt_eval  # noqa: E402
-from wildfire.viz import baseline as rv  # noqa: E402
+from wildfire.viz import bundles as bviz  # noqa: E402
 from wildfire.baseline.dataset import RealDataStore  # noqa: E402
 from wildfire.baseline.evaluation import (  # noqa: E402
     FULL_LIFE, PROTOCOLS, SIX_DAY, chain_cuts, score_windows)
@@ -93,7 +106,7 @@ def main(argv=None):
     p.add_argument("--real-data",
                    default="/mnt/wildfire/real-data/v5_wildfires_2026-10-08",
                    help="real-data root (fires.csv, samples.csv, samples/)")
-    p.add_argument("--output-dir",
+    p.add_argument("--output-dir", "--out", dest="output_dir",
                    help="default <baseline-dir>/eval")
     p.add_argument("--norm-stats",
                    help="z-score stats JSON (default: <real-data>/norm_cache)")
@@ -107,6 +120,13 @@ def main(argv=None):
                         f"(default {_DEFAULT_METRICS})")
     p.add_argument("--num-visuals", type=int, default=5,
                    help="how many fires to draw figures for (0 = none)")
+    p.add_argument("--all-chains", action="store_true",
+                   help="draw every protocol chain of every selected fire")
+    p.add_argument("--chain-start", type=int, default=None,
+                   help="keep only this chain start for each selected fire")
+    p.add_argument("--single", action="store_true",
+                   help="one combined animation per fire instead of one GIF "
+                        "per chain")
     p.add_argument("--fire-id", help="visualize (and score) one specific fire")
     p.add_argument("--max-fires", type=int, default=None,
                    help="score only the first N fires (debug)")
@@ -216,45 +236,70 @@ def main(argv=None):
     drawn = []
     if args.fire_id:
         vis_fires = list(fire_ids)
-    elif args.num_visuals and not args.metrics_only:
+    elif args.metrics_only:
+        vis_fires = []
+    elif args.all_chains:
+        vis_fires = list(fire_ids)
+    elif args.num_visuals:
         pool = sorted(per_fire) or sorted(fire_ids)
         vis_fires = sorted(random.Random(args.seed).sample(
             pool, min(args.num_visuals, len(pool))))
     else:
         vis_fires = []
 
+    if vis_fires:
+        missing = bviz.missing_channels(real_data)
+        if missing:
+            print(f"skipping figures: {real_data} lacks channels {missing}")
+            vis_fires = []
+
     written = []
     per_fire_extra = {}
     for fire_id in vis_fires:
+        cuts = chain_cuts(store, fire_id, args.eval_protocol)
+        if args.chain_start is not None:
+            cuts = [(s, length) for s, length in cuts
+                    if s == args.chain_start]
+            if not cuts:
+                print(f"  skip figure {fire_id}: no {args.eval_protocol} chain "
+                      f"at start {args.chain_start}")
+                continue
+        rollouts = []
         try:
-            # A figure shows one trajectory, so it always uses the fire's full
-            # life, whichever protocol scored it.
-            rollout = mtt_eval.build_rollout(store, base, fire_id)
+            for start, length in cuts:
+                rollout = window_rollouts.get((fire_id, start))
+                if rollout is None:
+                    try:
+                        rollout = mtt_eval.build_rollout(
+                            store, base, fire_id, start=start, length=length)
+                    except mtt_eval.MttBaselineError as exc:
+                        # One unusable chain costs only that window.
+                        print(f"  skip figure {fire_id}@{start}: "
+                              f"{type(exc).__name__}: {exc}")
+                        continue
+                rollouts.append(rollout)
         except Exception as exc:  # noqa: BLE001 - reported, not fatal
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             print(f"  skip figure {fire_id}: {type(exc).__name__}: {exc}")
             continue
-        metrics = per_fire.get(fire_id)
-        if metrics is None:
-            scored = score_fire(fire_id)
-            if scored:
-                extra = score_windows([(fire_id, start, r) for start, r in scored],
-                                      metric_names)
-                metrics = extra["per_fire"][str(fire_id)]
-                per_fire_extra[fire_id] = metrics
-        subtitle = "   ".join(f"{k}={metrics[k]:.3f}" for k in metric_names
-                              if metrics and k in metrics)
-        fig_dir = out_dir / "fires" / _slug(rollout.name, fire_id)
-        paths = {
-            "final_arrival_comparison.png": rv.render_final_arrival_comparison(
-                rollout, fig_dir / "final_arrival_comparison.png", subtitle),
-            "wind_coherence.png": rv.render_wind_coherence(
-                rollout, fig_dir / "wind_coherence.png", subtitle),
-            "direct_comparison.png": rv.render_direct_comparison(
-                rollout, fig_dir / "direct_comparison.png", subtitle),
-        }
-        written.append({"fire_id": fire_id, "dir": str(fig_dir), **paths})
+        if not rollouts:
+            continue
+        if fire_id not in per_fire:
+            extra = score_windows(
+                [(fire_id, r.start_step, r) for r in rollouts], metric_names)
+            if str(fire_id) in extra["per_fire"]:
+                per_fire_extra[fire_id] = extra["per_fire"][str(fire_id)]
+        fig_dir = out_dir / "fires" / _slug(rollouts[0].name, fire_id)
+        rendered = bviz.render_rollouts(real_data, rollouts, fig_dir,
+                                        single=args.single)
+        written.append({
+            "fire_id": fire_id, "dir": str(fig_dir),
+            "bundles": [str(p) for p in rendered["bundles"]],
+            "gifs": [str(p) for p in rendered["gifs"]],
+            "animation": (str(rendered["animation"])
+                          if rendered["animation"] else None),
+        })
         drawn.append(fire_id)
         print(f"  figures: {fig_dir}")
 

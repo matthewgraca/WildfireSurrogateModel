@@ -1,4 +1,5 @@
-"""Tests for the real-data baseline figures (wildfire.viz.baseline)."""
+"""Tests for the baseline footprint classifier and duration analyses
+(wildfire.viz.baseline) and the bundle/GIF writer (wildfire.viz.bundles)."""
 
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 import torch
 
 from wildfire.viz import baseline as rv
+from wildfire.viz import bundles as bviz
 from wildfire.baseline.infer import rollout_fire
 
 
@@ -23,17 +25,6 @@ class ConstMaskModel(torch.nn.Module):
 def rollout(real_store):
     return rollout_fire(ConstMaskModel(0.9), real_store,
                         "V5_2020_2020_00002", device=torch.device("cpu"))
-
-
-def test_figures_are_written_for_a_real_rollout(rollout, tmp_path):
-    paths = [
-        rv.render_final_arrival_comparison(rollout, tmp_path / "a.png", "x"),
-        rv.render_wind_coherence(rollout, tmp_path / "w.png", "x"),
-        rv.render_direct_comparison(rollout, tmp_path / "d.png", "x"),
-    ]
-    for path in paths:
-        p = tmp_path / path.split("/")[-1]
-        assert p.is_file() and p.stat().st_size > 5000
 
 
 def test_direct_comparison_array_uses_the_class_palette(rollout):
@@ -106,58 +97,22 @@ def test_unscored_cells_are_not_classified():
     assert (classes[~np.array([[True, False], [False, False]])] == 0).all()
 
 
-def test_arrival_colormap_scale_is_shared_and_ordered(rollout):
-    """Yellow at the fire's start, red at its end: YlOrRd with vmin 0."""
-    vmax = rv._arrival_vmax(rollout)
-    assert vmax > 0
-    finite = rollout.pred_arrival_hours[np.isfinite(rollout.pred_arrival_hours)]
-    assert finite.max() <= vmax + 1e-6
-    assert (rollout.pred_arrival_hours[rollout.perim0] == 0.0).all()
-
-
-def _pixels(path):
-    from PIL import Image
-
-    return np.asarray(Image.open(path).convert("RGB")).reshape(-1, 3)
-
-
-def test_figures_encode_the_requested_color_coding(rollout, tmp_path):
-    """The drawn colors are the request, not an approximation.
-
-    ``direct_comparison`` uses the yellow/blue/red/gray class palette (exact RGB
-    is visible in its legend swatches), the arrival maps use ``YlOrRd`` over
-    hours-since-forecast-start (both colormap ends appear in their colorbars),
-    and the wind figure actually draws a quiver field.
-    """
-    cmp_path = rv.render_final_arrival_comparison(rollout, tmp_path / "cmp.png")
-    direct = rv.render_direct_comparison(rollout, tmp_path / "direct.png")
-    wind = rv.render_wind_coherence(rollout, tmp_path / "wind.png")
-
-    px = _pixels(direct)
-    for label, color in (("true positive", rv.COLOR_TP),
-                         ("false positive", rv.COLOR_FP),
-                         ("false negative", rv.COLOR_FN),
-                         ("fire at forecast start", rv.COLOR_START)):
-        rgb = np.array([int(color[i:i + 2], 16) for i in (1, 3, 5)])
-        assert (np.abs(px - rgb).sum(axis=1) == 0).sum() > 10, label
-
-    from matplotlib import colormaps
-
-    px = _pixels(cmp_path)
-    cmap = colormaps[rv.CMAP_ARRIVAL]
-    # Both ends of YlOrRd are present (tolerance: the bar and the over-terrain
-    # blend are resampled, so exact RGB is not guaranteed).
-    for value in (0.0, 1.0):                     # Yl at the start, Rd at the end
-        rgb = np.array(cmap(value)[:3]) * 255
-        assert (np.abs(px - rgb).sum(axis=1) < 60).sum() > 100, value
-    # and the fire pixels form the YlOrRd family: red >= green >= blue
-    warm = (px[:, 0] > 180) & (px[:, 2] < 160) & (px[:, 0] >= px[:, 1])
-    assert warm.sum() > 1000
-    monotone = ((px[:, 0] >= px[:, 1]) & (px[:, 1] >= px[:, 2]))[warm]
-    assert monotone.mean() > 0.7
-
-    px = _pixels(wind)
-    assert (px < 60).all(axis=1).sum() > 500     # quiver arrows
+def test_render_rollouts_writes_the_model_forecast_bundle(real_store,
+                                                         renderer_real_root,
+                                                         tmp_path):
+    """The bundle carries the model's masks over the chain's raw canvas fields."""
+    rollout = rollout_fire(ConstMaskModel(0.9), real_store,
+                           "V5_2020_2020_00002", device=torch.device("cpu"))
+    out = tmp_path / "fig"
+    rendered = bviz.render_rollouts(renderer_real_root, [rollout], out)
+    stem = f"{rollout.fire_id}_s{rollout.start_step:02d}"
+    bundle = out / "bundles" / f"{stem}.npz"
+    gif = out / f"{stem}.gif"
+    assert rendered == {"dir": out, "bundles": [bundle], "gifs": [gif],
+                        "animation": None}
+    assert gif.is_file() and gif.with_suffix(".png").is_file()
+    with np.load(bundle) as z:
+        np.testing.assert_array_equal(z["forecast"], np.stack(rollout.pred))
 
 
 # ---------------------------------------------------------------------------

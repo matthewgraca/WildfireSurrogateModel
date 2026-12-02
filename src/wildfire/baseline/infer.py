@@ -22,9 +22,9 @@ from wildfire.baseline.trainer import HOURS_PER_T_UNIT
 from wildfire.core.arrays import (crop_to_original,
                                  pad_to_multiple_center)
 
-# Wind channels shown by the wind-coherence figure: terrain-adjusted
-# (WindNinja) wind is what drives the local spread, so it is preferred, with
-# the HRRR 10 m wind as fallback.
+# Wind channels carried by the rollout for the terrain-adjusted wind analysis:
+# terrain-adjusted (WindNinja) wind is what drives the local spread, so it is
+# preferred, with the HRRR 10 m wind as fallback.
 _WIND_CHANNEL_PAIRS = (("wn_u10", "wn_v10"), ("u10", "v10"))
 
 
@@ -165,3 +165,14 @@ def rollout_fire(model, store, fire_id, device=None, chain=None) -> "FireRollout
         cell_deg=rd.CELL_DEG,
         cell_m=rd.CELL_M,
     )
+
+
+def chain_rollout(model, store, fire_id, start, length=None,
+                  device=None) -> "FireRollout":
+    """One protocol window of a fire: the chain at ``start`` rolled forward.
+
+    ``length=None`` runs to the fire's last sample, exactly the cut
+    ``wildfire.baseline.evaluation.chain_cuts`` makes for ``full_life``.
+    """
+    chain = store.build_chain(str(fire_id), int(start), chain_len=length)
+    return rollout_fire(model, store, str(fire_id), device=device, chain=chain)

@@ -21,7 +21,7 @@ registered metric and both figure modules work unchanged:
   requested ``start`` sample's canvas window, or at the fire's first real sample
   when no ``start`` is given;
 * ``nonburnable`` marks cells whose fuel cannot burn (FBFM40 91/92/93/98/99, the
-  no-fuel code 0, and no-data cells) so the figures can paint them black.
+  no-fuel code 0, and no-data cells).
 
 **Channel indexing.** ``wildfire.baseline.dataset`` reserves position 0 of a chain's
 channel axis for the fire-state mask, so a store must keep ``"perimeter"``
@@ -30,7 +30,8 @@ first; the remaining channels then line up with their product indices. Pass
 without normalization statistics.
 
 Nothing here renders or trains: the CLI (``wildfire.runners.eval_mtt``) calls
-``wildfire.metrics.real`` for the numbers and ``wildfire.viz.baseline`` for the figures.
+``wildfire.metrics.real`` for the numbers and ``wildfire.viz.bundles`` for the
+figures (which take only this module's forecast masks).
 """
 
 from __future__ import annotations

@@ -8,16 +8,13 @@ mapping, the window origin, or the south-up orientation breaks that equality.
 """
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from wildfire.simulator import eval as me
-from wildfire.viz import baseline as rv
 from wildfire.baseline.dataset import RealDataStore
-from wildfire.metrics.real import FireRollout
 from wildfire.simulator import mtt as mb
 
 WIN = 135
@@ -340,47 +337,6 @@ def test_missing_step_row_is_an_error(mtt_root, mtt_base, store):
     base = me.read_baseline(mtt_root)
     with pytest.raises(me.MttBaselineError, match="threshold row"):
         me.build_rollout(store, base, "V5_2020_2020_00001")
-
-
-def test_mtt_figures_are_written(mtt_base, store, tmp_path):
-    rollout = me.build_rollout(store, mtt_base, "V5_2020_2020_00002")
-    paths = [
-        rv.render_final_arrival_comparison(rollout, tmp_path / "a.png",
-                                           "final_iou=1.000"),
-        rv.render_wind_coherence(rollout, tmp_path / "w.png"),
-        rv.render_direct_comparison(rollout, tmp_path / "d.png"),
-    ]
-    for path in paths:
-        p = Path(path)
-        assert p.is_file() and p.stat().st_size > 5000
-    # the MTT wording reaches the figures; the learned baseline keeps "Model"
-    assert rv._titles(rollout)[1].startswith("simulation start sample")
-    default = FireRollout(
-        fire_id="X", name="X", year=2020, state="CA", county="",
-        start_step=0, n_steps=1, pred=[np.zeros((WIN, WIN), bool)],
-        truth=[np.zeros((WIN, WIN), bool)], scored=[np.ones((WIN, WIN), bool)],
-        perim0=np.zeros((WIN, WIN), bool), extent_hours=np.array([12.0]),
-        t_hours=np.array([0.0]), pred_arrival_hours=np.zeros((WIN, WIN)),
-        truth_arrival_hours=np.zeros((WIN, WIN)), elev=np.zeros((WIN, WIN)))
-    assert default.pred_label == "Model"
-    assert rv._titles(default)[1].startswith("forecast start sample")
-
-
-def test_figures_paint_nonburnable_fuels_black(mtt_base, store, tmp_path):
-    from PIL import Image
-
-    rollout = me.build_rollout(store, mtt_base, "V5_2020_2020_00002")
-    plain = rv.render_final_arrival_comparison(rollout, tmp_path / "plain.png")
-    rollout.nonburnable = np.zeros((WIN, WIN), dtype=bool)
-    rollout.nonburnable[10:40, 10:40] = True
-    marked = rv.render_final_arrival_comparison(rollout, tmp_path / "marked.png")
-
-    def black_px(path):
-        img = np.asarray(Image.open(path).convert("RGB"))
-        return int((img.max(axis=2) < 10).sum())
-
-    assert black_px(plain) < black_px(marked)
-
 
 
 def test_chain_baseline_reads_the_chain_tree(chain_base):
