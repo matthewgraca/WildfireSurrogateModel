@@ -310,7 +310,8 @@ def frame(f, step, box, rel) -> Image.Image:
     t = meta["t_labels"][step - 1] if step else meta["t_inputs"][0]
     fig.text(xi, 0.875, "forecast start" if step == 0 else f"+{12 * step} h", fontsize=30, fontweight="bold",
              color=INK, va="center")
-    fig.text(xi, 0.81, pd.Timestamp(t).strftime("%-d %b %Y"), fontsize=14, color=MUTED, va="center")
+    ts = pd.Timestamp(t)      # %-d is a POSIX extension: MSVC raises on it
+    fig.text(xi, 0.81, f"{ts.day} {ts.strftime('%b %Y')}", fontsize=14, color=MUTED, va="center")
     timeline(fig, xi, 0.725, w, 0.03, step)
     sc = scores(f, max(step, 1))
     if step == 0:
