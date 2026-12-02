@@ -12,6 +12,7 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from matplotlib import pyplot as plt
 from PIL import Image
 
 from wildfire.baseline import rollout as chain_ops
@@ -19,6 +20,7 @@ from wildfire.baseline.dataset import RealDataStore
 from wildfire.runners import eval_mtt
 from wildfire.simulator import eval as mtt_eval
 from wildfire.viz import bundles as bviz
+from wildfire.viz import forecast as fviz
 
 WIN = 135
 CANVAS = 260
@@ -120,8 +122,24 @@ def test_render_rollouts_writes_chain_gif_and_png(chain_base, store,
     assert bundle.is_file()
     assert gif.is_file()
     assert gif.with_suffix(".png").is_file()
+    assert fviz.model_label(fviz.load(bundle)) == "MTT"
     with Image.open(gif) as im:
         assert im.n_frames == LEN + 1
+
+
+def test_frame_titles_name_the_forecast_source(chain_base, store,
+                                              renderer_real_root, tmp_path):
+    """Panel and acre row say who forecast: the bundle's label, not "Model"."""
+    rollout = mtt_eval.build_rollout(store, chain_base, FIRE, start=START,
+                                     length=LEN)
+    bundle = bviz.render_rollouts(renderer_real_root, [rollout],
+                                  tmp_path / "viz")["bundles"][0]
+    f = fviz.load(bundle)
+    fig = fviz.frame_figure(f, 1, fviz.crop(f), fviz.relief(f["elev"]))
+    texts = [t.get_text() for t in fig.texts]
+    plt.close(fig)
+    assert "MTT forecast" in texts and "MTT" in texts
+    assert not any("Model" in text for text in texts)
 
 
 def test_render_sequence_drops_repeated_first_frame(chain_base, store,

@@ -46,9 +46,11 @@ baseline — every protocol chain (`--all-chains`).
 ```
 
 The MTT baseline's evaluation writes the same set from its arrival fields
-(`wildfire.runners.eval_mtt`, where `--chain-start` keeps one chain start). A
-real product that lacks any field the renderer draws skips the figures and still
-writes the metrics.
+(`wildfire.runners.eval_mtt`, where `--chain-start` keeps one chain start). The
+forecast panel and the acre row are titled with the bundle's label: `VIIRS
+Model` for the learned baseline, `MTT` for the simulator. A real product that
+lacks any field the renderer draws skips the figures and still writes the
+metrics.
 
 ## Surrogate figures
 

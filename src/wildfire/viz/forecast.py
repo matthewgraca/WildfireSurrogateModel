@@ -1,7 +1,7 @@
 """One fire's six-day forecast as a GIF, a frame every 12 hours.
 
 Top row, over shaded elevation:
-    Model forecast                  the burn by arrival time, pale early, dark late
+    <label> forecast                the burn by arrival time, pale early, dark late
     Ground truth                    drawn the same way
     Forecast against ground truth   yellow = forecast burn that really burned, red = real burn the forecast
                                     missed, blue = forecast burn that did not happen
@@ -10,7 +10,9 @@ Bottom row: eight of the inputs at the forecast start, on the same frame.
     python viz.py bundle.npz [--out palisades.gif]
 
 The bundle is what rollout.save_bundle writes: the chain (raw inputs, start perimeter, ground truth), the
-forecast masks and the fire's name. Rows run south to north in the arrays and are flipped for drawing.
+forecast masks, the fire's name and the ``label`` of what produced the forecast (``VIIRS Model`` for the
+learned baseline, ``MTT`` for the simulator), which titles the forecast panel and the score rows. Rows run
+south to north in the arrays and are flipped for drawing.
 """
 from __future__ import annotations
 
@@ -74,6 +76,11 @@ def load(path) -> dict:
                 nonburn=np.nan_to_num(ch("fbfm_nonburnable")) > 0.5,
                 water=np.isnan(elev) | ((np.rint(np.nan_to_num(ch("fbfm_mode"), nan=-1)) == 98)
                                         & (np.nan_to_num(ch("lc_water_barren")) > 0.5)))
+
+
+def model_label(f) -> str:
+    """What produced the forecast: the bundle's ``label`` (VIIRS Model, MTT, ...)."""
+    return str(f["meta"].get("label") or "Model")
 
 
 def arrival(masks: np.ndarray, start: np.ndarray) -> np.ndarray:
@@ -283,13 +290,16 @@ def legend(fig, x, y, dy=0.036, fs=10.5):
         fig.text(x + 0.024, yy, lab, fontsize=fs, color=INK, va="center")
 
 
-def frame(f, step, box, rel) -> Image.Image:
+def frame_figure(f, step, box, rel):
+    """One frame as an open matplotlib figure (no file I/O)."""
     S, meta = f["start"], f["meta"]
     fig = plt.figure(figsize=(SLIDE_W, SLIDE_H))
     fig.text(0.012, 0.955, meta["name"], fontsize=15, fontweight="bold", color=INK, va="center")
     sh = 0.50; side = sh * SLIDE_H / SLIDE_W; y0 = 0.375
     th = 0.18; tw = th * SLIDE_H / SLIDE_W; ty = 0.112; tgap = 0.0105
-    for i, lab in enumerate(["Model forecast", "Ground truth", "Forecast against ground truth"]):
+    name = model_label(f)
+    for i, lab in enumerate([f"{name} forecast", "Ground truth",
+                             "Forecast against ground truth"]):
         x = 0.02 + i * (side + 0.012)
         ax = fig.add_axes([x, y0, side, sh])
         ext = base_map(ax, rel, f, box)
@@ -318,7 +328,7 @@ def frame(f, step, box, rel) -> Image.Image:
         rows = [("Fire at start", f"{sc['start_acres']:,.0f} acres")]
     else:
         num = lambda v: "" if v is None else f"{v:.2f}"
-        rows = [("Forecast", f"{sc['forecast_acres']:,.0f} acres"), ("Ground truth", f"{sc['truth_acres']:,.0f} acres"),
+        rows = [(name, f"{sc['forecast_acres']:,.0f} acres"), ("Ground truth", f"{sc['truth_acres']:,.0f} acres"),
                 ("Growth IoU", num(sc["growth_iou"])), ("Whole fire IoU", num(sc["fire_iou"]))]
         wind = wind_of(f, step)
         if wind:
@@ -327,6 +337,12 @@ def frame(f, step, box, rel) -> Image.Image:
         fig.text(xi, 0.615 - j * 0.047, a, fontsize=12.5, color=INK, va="center")
         fig.text(xi + w, 0.615 - j * 0.047, b, fontsize=12.5, color=INK, va="center", ha="right", fontweight="bold")
     legend(fig, 0.02 + 8 * (tw + tgap) + 0.012, 0.30)
+    return fig
+
+
+def frame(f, step, box, rel) -> Image.Image:
+    """One frame rasterized, footer included."""
+    fig = frame_figure(f, step, box, rel)
     buf = io.BytesIO(); fig.savefig(buf, format="png", dpi=DPI, facecolor="white"); plt.close(fig)
     buf.seek(0)
     return footer(Image.open(buf).convert("RGB"))

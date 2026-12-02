@@ -57,7 +57,8 @@ def write_rollout_bundle(real_data, rollout, path) -> Path:
             f"{forecast.shape[1:]} != chain grid {cd.start.shape}")
     path = Path(path)
     chain_ops.save_bundle(path, cd, forecast,
-                          str(rollout.name or rollout.fire_id))
+                          str(rollout.name or rollout.fire_id),
+                          str(rollout.pred_label))
     return path
 
 

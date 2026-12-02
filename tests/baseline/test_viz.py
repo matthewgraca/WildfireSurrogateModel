@@ -9,6 +9,7 @@ import torch
 
 from wildfire.viz import baseline as rv
 from wildfire.viz import bundles as bviz
+from wildfire.viz import forecast as fviz
 from wildfire.baseline.infer import rollout_fire
 
 
@@ -113,6 +114,7 @@ def test_render_rollouts_writes_the_model_forecast_bundle(real_store,
     assert gif.is_file() and gif.with_suffix(".png").is_file()
     with np.load(bundle) as z:
         np.testing.assert_array_equal(z["forecast"], np.stack(rollout.pred))
+    assert fviz.model_label(fviz.load(bundle)) == "VIIRS Model"
 
 
 # ---------------------------------------------------------------------------

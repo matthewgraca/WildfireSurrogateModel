@@ -130,11 +130,13 @@ def chain_data(chain: Chain, root, canvas_root, hold_weather_after_h=48) -> Chai
                      t_labels=[rows[s + k]["t_label"] for k in range(L)], lat=lat, lon=lon)
 
 
-def save_bundle(path, cd: ChainData, forecast: np.ndarray, name: str) -> None:
+def save_bundle(path, cd: ChainData, forecast: np.ndarray, name: str,
+                label: str) -> None:
+    """Write one bundle; ``label`` is what the figures call the forecast source."""
     forecast = np.asarray(forecast, bool) | cd.start
     raw = cd.raw.copy()
     raw[1:, cd.names.index("perimeter")] = forecast[:-1]
-    meta = dict(name=name, fire_id=cd.chain.fire_id, start=cd.chain.start, length=cd.chain.length,
+    meta = dict(name=name, label=label, fire_id=cd.chain.fire_id, start=cd.chain.start, length=cd.chain.length,
                 channels=list(cd.names), t_inputs=list(cd.t_inputs), t_labels=list(cd.t_labels))
     np.savez_compressed(path, raw=raw, truth=cd.truth, start=cd.start, forecast=forecast,
                         lat=cd.lat, lon=cd.lon, meta=json.dumps(meta))
