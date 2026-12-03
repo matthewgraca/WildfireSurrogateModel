@@ -39,7 +39,10 @@ fire-duration field against independent windows:
 * its landscape is the start window's bounding box cropped from the fire-level
   375 m raster (the LFPS ingest happens once per fire);
 * `MTT_SIM_TIME` is 180 × chain length, so sample `k` of the chain is scored at
-  180·(k+1) minutes.
+  180·(k+1) minutes. This means that given a chain of 12 hours per frame with 
+  a step of 12 hours for a 144 hour chain, only 36 hours of burn is simulated. 
+  This is fine since MTT has a tendency to overburn, as it doesn't account for 
+  the diurnal patterns of fire spread intensity.
 
 The whole-fire run is always kept alongside the chains: `full_life` and the
 figures read it. A chain that cannot be built (empty ignition, uncovered
