@@ -24,8 +24,8 @@ written from the bundles the model is scored on (`wildfire.viz.bundles`): each
 chain's raw canvas inputs and start perimeter, the observed truth and the
 forecast masks, so the picture and the metrics cannot disagree. Fires come from
 a seeded sample (`--num-visuals`, default 5), one named fire
-(`--fire-name "Claremont" --year 2020`, or `--fire-id`), or — for the MTT
-baseline — every protocol chain (`--all-chains`).
+(`--fire-name "Claremont" --year 2020`, or `--fire-id`), or every selected fire
+(`--all-fires`, or `--all-chains` in the MTT baseline).
 
 | file | content |
 |---|---|

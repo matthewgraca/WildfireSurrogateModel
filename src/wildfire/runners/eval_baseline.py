@@ -46,9 +46,16 @@ model was given, not a re-normalized view. A real product missing any field the
 renderer draws (``wildfire.viz.bundles.REQUIRED_CHANNELS``) skips the figures and
 still writes the metrics.
 
+Fires are a seeded sample (``--num-visuals``, default 5), one named fire, or
+every selected fire (``--all-fires``), which is ``eval_mtt``'s ``--all-chains``.
+
     # whole validation set, 5 figures, default metrics
     python -m wildfire.runners.eval_baseline --run-dir /mnt/wildfire/surrogate-model/real-baseline \
         --real-data /mnt/wildfire/real-data/v5_wildfires_2026-10-08
+
+    # every fire of the split, one animation each
+    python -m wildfire.runners.eval_baseline --run-dir ... --real-data ... \
+        --all-fires --single
 
     # one specific fire as a single animation, extra metrics
     python -m wildfire.runners.eval_baseline --run-dir ... --real-data ... \
@@ -180,6 +187,9 @@ def main(argv=None):
                         f"(default {_DEFAULT_METRICS})")
     p.add_argument("--num-visuals", type=int, default=5,
                    help="how many fires to draw figures for (0 = none)")
+    p.add_argument("--all-fires", action="store_true",
+                   help="draw every selected fire, not just the --num-visuals "
+                        "sample")
     p.add_argument("--single", action="store_true",
                    help="one combined animation per fire instead of one GIF "
                         "per chain")
@@ -284,7 +294,13 @@ def main(argv=None):
         vis_fires = [fire_id]
         if fire_id not in per_fire:
             outside_split = [fire_id]
-    elif args.num_visuals and not args.metrics_only:
+    elif args.metrics_only:
+        vis_fires = []
+    elif args.all_fires:
+        # Every selected fire (--split-key/--max-fires already applied), scored
+        # or not: the figure loop falls back to a full-life chain.
+        vis_fires = sorted(fire_ids)
+    elif args.num_visuals:
         # When nothing was scored (--vis-only) fall back to the split's fires.
         # Short fires with no protocol window are still eligible: the figure
         # loop draws their full life instead.
